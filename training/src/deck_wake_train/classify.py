@@ -52,7 +52,27 @@ def load_sidecar(wav_path: Path) -> dict[str, Any]:
         return {}
 
 
-def transcribe_faster_whisper(wav_path: Path) -> str:
+def extract_timestamp_ms(name_or_path: str | Path, metadata: dict[str, Any] | None = None) -> float | None:
+    """Extract capture timestamp in ms from metadata dict or filename `utt_<ms>_<seq>.wav`."""
+    if metadata:
+        raw_ts = metadata.get("timestamp_ms")
+        if isinstance(raw_ts, (int, float)):
+            return float(raw_ts)
+        nested = metadata.get("metadata")
+        if isinstance(nested, dict) and isinstance(nested.get("timestamp_ms"), (int, float)):
+            return float(nested["timestamp_ms"])
+    name = Path(name_or_path).name
+    m = re.search(r"utt_(\d+(?:\.\d+)?)_\d+", name)
+    if m:
+        return float(m.group(1))
+    m_alt = re.search(r"(\d{10,16})", name)
+    if m_alt:
+        return float(m_alt.group(1))
+    return None
+
+
+def transcribe_faster_whisper(wav_path: Path) -> tuple[str, list[dict[str, Any]]]:
+    """Transcribe audio with faster-whisper, returning `(transcript, words)` with timestamps."""
     try:
         from faster_whisper import WhisperModel  # type: ignore
     except ImportError as exc:
@@ -62,15 +82,42 @@ def transcribe_faster_whisper(wav_path: Path) -> str:
         ) from exc
 
     model = _get_whisper_model(WhisperModel)
+    audio_input: Any = str(wav_path)
     try:
         import soundfile as sf  # type: ignore
 
         audio, _sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
-        mono = audio.mean(axis=1)
-        segments, _info = model.transcribe(mono, beam_size=1, vad_filter=True)
+        audio_input = audio.mean(axis=1)
     except ImportError:
-        segments, _info = model.transcribe(str(wav_path), beam_size=1, vad_filter=True)
-    return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        pass
+
+    try:
+        segments, _info = model.transcribe(
+            audio_input, beam_size=1, vad_filter=True, word_timestamps=True
+        )
+    except TypeError:
+        segments, _info = model.transcribe(audio_input, beam_size=1, vad_filter=True)
+
+    texts: list[str] = []
+    words: list[dict[str, Any]] = []
+    for seg in segments:
+        seg_text = getattr(seg, "text", "")
+        if seg_text and seg_text.strip():
+            texts.append(seg_text.strip())
+        seg_words = getattr(seg, "words", None)
+        if seg_words:
+            for w in seg_words:
+                w_text = str(getattr(w, "word", "")).strip()
+                if not w_text:
+                    continue
+                words.append(
+                    {
+                        "word": w_text,
+                        "start": float(getattr(w, "start", 0.0)),
+                        "end": float(getattr(w, "end", 0.0)),
+                    }
+                )
+    return " ".join(texts).strip(), words
 
 
 _WHISPER_CACHE: dict[str, Any] = {}
@@ -105,6 +152,154 @@ def _has_cjk(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in text)
 
 
+_CJK_FALLBACK_PINYIN: dict[str, str] = {
+    "花": "hua",
+    "画": "hua",
+    "华": "hua",
+    "化": "hua",
+    "划": "hua",
+    "哗": "hua",
+    "话": "hua",
+    "桦": "hua",
+    "滑": "hua",
+    "骅": "hua",
+    "哈": "ha",
+    "呵": "he",
+    "发": "fa",
+    "法": "fa",
+    "放": "fang",
+    "说": "shuo",
+    "电": "dian",
+}
+
+
+def _to_pinyin_tokens(text: str) -> list[str]:
+    """Convert CJK/mixed text into lowercase tone-less pinyin tokens.
+
+    Uses `pypinyin` when installed, falling back to `_CJK_FALLBACK_PINYIN`.
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    try:
+        from pypinyin import Style, lazy_pinyin  # type: ignore
+
+        raw = lazy_pinyin(cleaned, style=Style.NORMAL, errors="ignore")
+        tokens = [re.sub(r"[^a-z0-9]", "", tok.lower()) for tok in raw]
+        return [tok for tok in tokens if tok]
+    except ImportError:
+        tokens = []
+        buf = ""
+        for ch in cleaned:
+            if "\u4e00" <= ch <= "\u9fff":
+                if buf:
+                    tokens.extend(t for t in normalize_text(buf).split() if t)
+                    buf = ""
+                tokens.append(_CJK_FALLBACK_PINYIN.get(ch, ch))
+            else:
+                buf += ch
+        if buf:
+            tokens.extend(t for t in normalize_text(buf).split() if t)
+        return tokens
+
+
+def _pinyin_similarity(t_tokens: list[str], w_tokens: list[str]) -> tuple[bool, float]:
+    """Return `(exact_subsequence_match, best_window_ratio)` on pinyin token lists."""
+    if not t_tokens or not w_tokens:
+        return False, 0.0
+    t_joined = "".join(t_tokens)
+    w_joined = "".join(w_tokens)
+    if w_joined and w_joined in t_joined:
+        return True, 1.0
+    best = SequenceMatcher(None, t_joined, w_joined).ratio()
+    w_len = len(w_tokens)
+    if len(t_tokens) > w_len:
+        for i in range(len(t_tokens) - w_len + 1):
+            win = "".join(t_tokens[i : i + w_len])
+            best = max(best, SequenceMatcher(None, win, w_joined).ratio())
+    # Account for partial syllable overlap (e.g. "说话" [shuo, hua] vs "画画" [hua, hua])
+    remaining = list(t_tokens)
+    matched = 0
+    for tok in w_tokens:
+        if tok in remaining:
+            remaining.remove(tok)
+            matched += 1
+    if matched > 0:
+        best = max(best, matched / float(len(w_tokens)))
+    return False, best
+
+
+def find_wake_t_end(words: list[dict[str, Any]], wake_phrase: str) -> float | None:
+    """Locate end timestamp (seconds) of the wake word/phrase inside ASR word list."""
+    if not words:
+        return None
+    aliases = _split_wake_aliases(wake_phrase)
+    if not aliases:
+        return None
+
+    norm_words = [normalize_text(str(w.get("word", ""))) for w in words]
+    for alias in aliases:
+        alias_no_space = alias.replace(" ", "")
+        # Sliding span match over word tokens (handles both spaced English and CJK chars)
+        for i in range(len(words)):
+            joined = ""
+            for j in range(i, min(len(words), i + 6)):
+                joined += norm_words[j].replace(" ", "")
+                if not joined:
+                    continue
+                if alias_no_space == joined or (alias_no_space and alias_no_space in joined):
+                    end_val = words[j].get("end")
+                    if isinstance(end_val, (int, float)):
+                        return round(float(end_val), 3)
+
+    # Phonetic fallback when exact text match fails
+    for alias in aliases:
+        if not _has_cjk(alias):
+            continue
+        w_py = "".join(_to_pinyin_tokens(alias))
+        if not w_py:
+            continue
+        for i in range(len(words)):
+            joined_py = ""
+            for j in range(i, min(len(words), i + 6)):
+                joined_py += "".join(_to_pinyin_tokens(str(words[j].get("word", ""))))
+                if w_py and w_py in joined_py:
+                    end_val = words[j].get("end")
+                    if isinstance(end_val, (int, float)):
+                        return round(float(end_val), 3)
+    return None
+
+
+def apply_quarantine_mask(
+    records: list[dict[str, Any]],
+    window_ms: float = 2000.0,
+) -> list[dict[str, Any]]:
+    """Mark any non-`wake` record within `±window_ms` of an `ambiguous` record as quarantined.
+
+    Mutates and returns `records`. `wake` records are never quarantined.
+    """
+    ambiguous_ts: list[float] = []
+    for rec in records:
+        if rec.get("label") != "ambiguous":
+            continue
+        wav_name = str(rec.get("wav") or rec.get("filename") or "")
+        ts = extract_timestamp_ms(wav_name, rec)
+        if ts is not None:
+            ambiguous_ts.append(ts)
+
+    for rec in records:
+        if rec.get("label") == "wake":
+            rec["quarantined"] = False
+            continue
+        wav_name = str(rec.get("wav") or rec.get("filename") or "")
+        ts = extract_timestamp_ms(wav_name, rec)
+        if ts is not None and ambiguous_ts and any(abs(ts - a_ts) <= window_ms for a_ts in ambiguous_ts):
+            rec["quarantined"] = True
+        else:
+            rec["quarantined"] = False
+    return records
+
+
 def classify_heuristic(transcript: str, wake_phrase: str) -> dict[str, Any]:
     norm_t = normalize_text(transcript)
     aliases = _split_wake_aliases(wake_phrase)
@@ -114,6 +309,31 @@ def classify_heuristic(transcript: str, wake_phrase: str) -> dict[str, Any]:
     for norm_w in aliases:
         if norm_t == norm_w or f" {norm_w} " in f" {norm_t} " or (_has_cjk(norm_w) and norm_w in norm_t):
             return {"label": "wake", "confidence": 0.95, "reason": f"wake_phrase_match:{norm_w}"}
+
+    # CJK phonetic / homophone matching (pypinyin if installed, else built-in map)
+    has_cjk_alias = any(_has_cjk(a) for a in aliases)
+    if has_cjk_alias or _has_cjk(norm_t):
+        t_py = _to_pinyin_tokens(norm_t)
+        best_py_ratio = 0.0
+        best_py_alias = ""
+        for norm_w in aliases:
+            w_py = _to_pinyin_tokens(norm_w)
+            exact_py, py_ratio = _pinyin_similarity(t_py, w_py)
+            if exact_py and (len("".join(w_py)) >= 2):
+                return {
+                    "label": "ambiguous",
+                    "confidence": 0.75,
+                    "reason": f"cjk_homophone_match:{norm_w}:{''.join(w_py)}",
+                }
+            if py_ratio > best_py_ratio:
+                best_py_ratio = py_ratio
+                best_py_alias = norm_w
+        if best_py_ratio >= 0.50:
+            return {
+                "label": "hard_neg",
+                "confidence": round(min(0.90, 0.50 + best_py_ratio * 0.40), 3),
+                "reason": f"cjk_phonetic_near_miss:{best_py_alias}:{best_py_ratio:.2f}",
+            }
 
     best_ratio = 0.0
     best_alias = ""
@@ -238,14 +458,40 @@ def classify_cli(
     return _parse_classifier_json(proc.stdout)
 
 
+def _load_all_records(labels_path: Path) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    if not labels_path.exists():
+        return records
+    with labels_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return records
+
+
+def _write_all_records(labels_path: Path, records: list[dict[str, Any]]) -> None:
+    tmp_path = labels_path.with_suffix(".jsonl.tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    tmp_path.replace(labels_path)
+
+
 def run_classifier(args: argparse.Namespace) -> dict[str, int]:
     inbox: Path = args.inbox
     dataset_dir: Path = args.dataset_dir
     labels_path = dataset_dir / "labels.jsonl"
     already_classified = load_classified_filenames(labels_path)
+    existing_records = _load_all_records(labels_path)
 
     wavs = sorted(inbox.glob("*.wav"))
     counts = {"processed": 0, "skipped": 0, "wake": 0, "hard_neg": 0, "neg": 0, "ambiguous": 0}
+    new_records: list[dict[str, Any]] = []
 
     if not args.dry_run:
         dataset_dir.mkdir(parents=True, exist_ok=True)
@@ -258,8 +504,9 @@ def run_classifier(args: argparse.Namespace) -> dict[str, int]:
             continue
 
         sidecar = load_sidecar(wav_path)
+        words: list[dict[str, Any]] = []
         if args.asr == "faster-whisper":
-            transcript = transcribe_faster_whisper(wav_path)
+            transcript, words = transcribe_faster_whisper(wav_path)
             if not transcript.strip():
                 result = {"label": "neg", "confidence": 0.9, "reason": "no_speech"}
             else:
@@ -269,19 +516,32 @@ def run_classifier(args: argparse.Namespace) -> dict[str, int]:
             result = _dispatch_stage2(args, transcript, sidecar, wav_path)
 
         label = result["label"]
+        t_end: float | None = None
+        if label == "wake" and words:
+            t_end = find_wake_t_end(words, args.wake_phrase)
+        elif label == "wake" and isinstance(sidecar.get("t_end"), (int, float)):
+            t_end = float(sidecar["t_end"])
+
+        metadata = {
+            k: sidecar[k]
+            for k in ("timestamp_ms", "duration_secs", "rms_left_dbfs", "rms_right_dbfs", "azimuth_deg")
+            if k in sidecar
+        }
+        if "timestamp_ms" not in metadata:
+            ts = extract_timestamp_ms(wav_path.name)
+            if ts is not None:
+                metadata["timestamp_ms"] = ts
+
         record = {
             "wav": wav_path.name,
             "label": label,
             "confidence": result["confidence"],
             "reason": result["reason"],
             "transcript": transcript,
+            "t_end": t_end,
             "classifier": args.classifier,
             "asr": args.asr,
-            "metadata": {
-                k: sidecar[k]
-                for k in ("timestamp_ms", "duration_secs", "rms_left_dbfs", "rms_right_dbfs", "azimuth_deg")
-                if k in sidecar
-            },
+            "metadata": metadata,
         }
 
         dest = dataset_dir / label / wav_path.name
@@ -290,12 +550,16 @@ def run_classifier(args: argparse.Namespace) -> dict[str, int]:
                 shutil.move(str(wav_path), str(dest))
             else:
                 shutil.copy2(str(wav_path), str(dest))
-            with labels_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(record) + "\n")
+        new_records.append(record)
 
         counts["processed"] += 1
         counts[label] += 1
-        print(json.dumps(record))
+        print(json.dumps(record, ensure_ascii=False))
+
+    if not args.dry_run and (new_records or existing_records):
+        all_records = existing_records + new_records
+        apply_quarantine_mask(all_records, window_ms=2000.0)
+        _write_all_records(labels_path, all_records)
 
     return counts
 

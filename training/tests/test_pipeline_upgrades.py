@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+PKG_DIR = SRC_DIR / "deck_wake_train"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
+
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
+
+if np is None and "deck_wake_train" not in sys.modules:
+    # Avoid eagerly importing features.py (which requires numpy) during pure-Python tests.
+    pkg = types.ModuleType("deck_wake_train")
+    pkg.__path__ = [str(PKG_DIR)]
+    sys.modules["deck_wake_train"] = pkg
+
+from deck_wake_train.audit import audit_dataset  # noqa: E402
+from deck_wake_train.classify import (  # noqa: E402
+    apply_quarantine_mask,
+    classify_heuristic,
+    extract_timestamp_ms,
+    find_wake_t_end,
+)
+from deck_wake_train.eval_streaming import count_triggers, evaluate_stream_scores  # noqa: E402
+from deck_wake_train.mine_hard_negs import find_hard_negative_windows  # noqa: E402
+
+
+class TestClassifyUpgrades(unittest.TestCase):
+    def test_extract_timestamp_ms(self) -> None:
+        self.assertEqual(extract_timestamp_ms("utt_1700000001000_0001.wav"), 1700000001000.0)
+        self.assertEqual(
+            extract_timestamp_ms("clip.wav", {"metadata": {"timestamp_ms": 42000}}),
+            42000.0,
+        )
+
+    def test_apply_quarantine_mask_preserves_wake(self) -> None:
+        records = [
+            {"wav": "utt_10000_001.wav", "label": "ambiguous"},
+            {"wav": "utt_11500_002.wav", "label": "neg"},
+            {"wav": "utt_11900_003.wav", "label": "hard_neg"},
+            {"wav": "utt_11000_004.wav", "label": "wake"},
+            {"wav": "utt_13000_005.wav", "label": "neg"},
+        ]
+        apply_quarantine_mask(records, window_ms=2000.0)
+        by_wav = {r["wav"]: r["quarantined"] for r in records}
+        self.assertTrue(by_wav["utt_11500_002.wav"])
+        self.assertTrue(by_wav["utt_11900_003.wav"])
+        self.assertFalse(by_wav["utt_11000_004.wav"])
+        self.assertFalse(by_wav["utt_13000_005.wav"])
+
+    def test_cjk_homophone_matching(self) -> None:
+        res_exact = classify_heuristic("画画", "画画,huahua")
+        self.assertEqual(res_exact["label"], "wake")
+
+        res_homophone = classify_heuristic("花花", "画画")
+        self.assertIn(res_homophone["label"], ("ambiguous", "hard_neg"))
+        self.assertNotEqual(res_homophone["label"], "neg")
+
+        res_single = classify_heuristic("说话", "画画")
+        self.assertIn(res_single["label"], ("ambiguous", "hard_neg"))
+
+        res_unrelated = classify_heuristic("hello world today", "画画")
+        self.assertEqual(res_unrelated["label"], "neg")
+
+    def test_find_wake_t_end(self) -> None:
+        words = [
+            {"word": "ok", "start": 0.1, "end": 0.3},
+            {"word": "hey", "start": 0.4, "end": 0.6},
+            {"word": "deck", "start": 0.65, "end": 0.95},
+            {"word": "open", "start": 1.1, "end": 1.4},
+        ]
+        self.assertEqual(find_wake_t_end(words, "hey deck"), 0.95)
+        self.assertIsNone(find_wake_t_end(words, "unknown"))
+
+        cjk_words = [
+            {"word": "花", "start": 0.2, "end": 0.45},
+            {"word": "花", "start": 0.45, "end": 0.72},
+        ]
+        self.assertEqual(find_wake_t_end(cjk_words, "画画"), 0.72)
+
+
+class TestAuditCLI(unittest.TestCase):
+    def test_audit_updates_label_and_moves_wav(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            amb_dir = root / "ambiguous"
+            amb_dir.mkdir()
+            wav_path = amb_dir / "utt_10000_001.wav"
+            wav_path.write_bytes(b"RIFF")
+            labels_path = root / "labels.jsonl"
+            labels_path.write_text(
+                json.dumps({"wav": wav_path.name, "label": "ambiguous", "transcript": "花花"}) + "\n",
+                encoding="utf-8",
+            )
+            answers = iter(["y"])
+            stats = audit_dataset(
+                dataset_dir=root,
+                target_labels={"ambiguous"},
+                no_play=True,
+                input_fn=lambda _prompt: next(answers),
+            )
+            self.assertEqual(stats["wake"], 1)
+            self.assertTrue((root / "wake" / wav_path.name).exists())
+            self.assertFalse(wav_path.exists())
+            updated = json.loads(labels_path.read_text(encoding="utf-8").strip())
+            self.assertEqual(updated["label"], "wake")
+            self.assertTrue(updated["audited"])
+
+
+class TestStreamingAndMining(unittest.TestCase):
+    def test_count_triggers_patience_and_cooldown(self) -> None:
+        probs = [0.2, 0.8, 0.85, 0.9, 0.9, 0.9, 0.2, 0.8, 0.85]
+        # With patience=2 and cooldown=3 steps:
+        # trigger at idx 2 (cooldown skips idx 3,4,5), then idx 6 resets, trigger at idx 8
+        self.assertEqual(count_triggers(probs, threshold=0.7, patience=2, cooldown_steps=3), 2)
+        # Single spike does not trigger when patience=2
+        self.assertEqual(count_triggers([0.1, 0.9, 0.1, 0.9, 0.1], threshold=0.7, patience=2, cooldown_steps=2), 0)
+
+    def test_eval_streaming_threshold_sweep(self) -> None:
+        streams = [
+            {"label": "wake", "probs": [0.1, 0.6, 0.65, 0.1], "duration_s": 1.0},
+            {"label": "wake", "probs": [0.1, 0.9, 0.92, 0.2], "duration_s": 1.0},
+            {"label": "neg", "probs": [0.1, 0.55, 0.58, 0.1], "duration_s": 1800.0},
+        ]
+        rows = evaluate_stream_scores(
+            streams,
+            thresholds=[0.5, 0.7],
+            patience=2,
+            cooldown_ms=1500.0,
+        )
+        self.assertEqual(len(rows), 2)
+        low, high = rows
+        self.assertEqual((low["tp"], low["fn"], low["fp"]), (2, 0, 1))
+        self.assertEqual(low["frr"], 0.0)
+        self.assertEqual(low["fa_per_hr"], 2.0)
+        self.assertEqual((high["tp"], high["fn"], high["fp"]), (1, 1, 0))
+        self.assertEqual(high["frr"], 0.5)
+        self.assertEqual(high["fa_per_hr"], 0.0)
+
+    def test_find_hard_negative_windows_refractory(self) -> None:
+        # 80 ms per step -> 500 ms gap = ceil(500/80) = 7 steps
+        probs = [0.05, 0.25, 0.30, 0.40, 0.10, 0.10, 0.10, 0.10, 0.35]
+        hits = find_hard_negative_windows(probs, hop_frames=8, threshold=0.15, min_gap_ms=500.0)
+        self.assertEqual(hits, [(8, 0.25), (64, 0.35)])
+
+
+@unittest.skipIf(np is None, "numpy not installed")
+class TestNumpyHelpers(unittest.TestCase):
+    def test_mix_with_ambient_snr(self) -> None:
+        from deck_wake_train.synth_dataset import mix_with_ambient
+
+        rng = np.random.default_rng(123)
+        n = 16000
+        sig = np.full((n, 2), 0.1, dtype=np.float32)
+        amb = rng.normal(0.0, 0.5, size=(n, 2)).astype(np.float32)
+        mixed = mix_with_ambient(sig, amb, snr_db=10.0, rng=rng)
+        self.assertEqual(mixed.shape, (n, 2))
+        self.assertEqual(mixed.dtype, np.float32)
+
+        added_noise = mixed - sig
+        sig_pow = float(np.mean(sig**2))
+        noise_pow = float(np.mean(added_noise**2))
+        measured_snr = 10.0 * np.log10(sig_pow / noise_pow)
+        self.assertAlmostEqual(measured_snr, 10.0, delta=0.5)
+
+
+@unittest.skipIf(torch is None or np is None, "torch/numpy not installed")
+class TestTrainUpgrades(unittest.TestCase):
+    def test_chronological_split_and_quarantine_exclusion(self) -> None:
+        from deck_wake_train.train import collect_items, split_items
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("neg", "wake", "wake_synth"):
+                (root / name).mkdir()
+            for name in (
+                "neg/utt_1000_1.wav",
+                "neg/utt_2000_2.wav",
+                "neg/utt_3000_3.wav",
+                "wake/utt_4000_4.wav",
+                "wake_synth/synth_0.wav",
+            ):
+                (root / name).write_bytes(b"RIFF")
+
+            labels_path = root / "labels.jsonl"
+            labels_path.write_text(
+                json.dumps({"wav": "utt_2000_2.wav", "label": "neg", "quarantined": True}) + "\n",
+                encoding="utf-8",
+            )
+
+            items = collect_items(root, include_synth=True)
+            names = [p.name for p, *_ in items]
+            self.assertNotIn("utt_2000_2.wav", names)
+            self.assertIn("synth_0.wav", names)
+
+            train_items, val_items = split_items(items, val_split=0.34, seed=42, split_mode="chronological")
+            val_names = [p.name for p, *_ in val_items]
+            train_names = [p.name for p, *_ in train_items]
+            self.assertEqual(val_names, ["utt_4000_4.wav"])
+            self.assertIn("synth_0.wav", train_names)
+
+    def test_t_end_jitter_and_spec_augment_shape(self) -> None:
+        from deck_wake_train.train import StereoWakeDataset, apply_spec_augment
+
+        feats = np.ones((5, 40, 140), dtype=np.float32)
+        aug = apply_spec_augment(feats, max_freq_mask=6, max_time_mask=12, num_masks=2, rng=np.random.default_rng(7))
+        self.assertEqual(aug.shape, feats.shape)
+        self.assertTrue(np.any(aug == 0.0))
+
+        ds = StereoWakeDataset([], window_frames=98, augment=True, jitter_ms=150.0)
+        cropped = ds._crop_or_pad(feats, t_end=1.1)
+        self.assertEqual(cropped.shape, (5, 40, 98))
+
+    def test_focal_loss_forward_backward(self) -> None:
+        from deck_wake_train.train import FocalLoss
+
+        criterion = FocalLoss(gamma=2.0, fp_penalty=5.0, reduction="none")
+        logits = torch.tensor([[0.1, 1.2], [0.1, 1.2]], requires_grad=True)
+        targets = torch.tensor([0, 1], dtype=torch.long)
+        losses = criterion(logits, targets)
+        self.assertEqual(losses.shape, (2,))
+        self.assertGreater(float(losses[0].item()), float(losses[1].item()))
+        losses.mean().backward()
+        self.assertIsNotNone(logits.grad)
+
+
+if __name__ == "__main__":
+    unittest.main()

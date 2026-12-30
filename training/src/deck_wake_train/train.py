@@ -2,32 +2,126 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import random
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from .features import SAMPLE_RATE, extract_dual_channel_features
+from .classify import extract_timestamp_ms, load_sidecar
+from .features import HOP_LENGTH, SAMPLE_RATE, extract_dual_channel_features
 from .model import DualMicWakeNet, export_onnx
 
+SYNTH_SOURCES = frozenset({"wake_synth", "hard_neg_synth", "hard_neg_mined"})
 
-def collect_items(root: Path, hard_neg_weight: float = 2.5) -> list[tuple[Path, int, float, str]]:
+
+def _load_labels_index(root: Path) -> dict[str, dict[str, Any]]:
+    labels_path = root / "labels.jsonl"
+    index: dict[str, dict[str, Any]] = {}
+    if not labels_path.exists():
+        return index
+    with labels_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            wav_name = rec.get("wav") or rec.get("filename")
+            if isinstance(wav_name, str):
+                index[wav_name] = rec
+    return index
+
+
+def collect_items(
+    root: Path,
+    hard_neg_weight: float = 2.5,
+    include_synth: bool = True,
+    hard_neg_mined_weight: float = 4.0,
+) -> list[tuple[Path, int, float, str]]:
+    """Collect training WAVs while skipping quarantined records from `labels.jsonl`."""
+    labels_idx = _load_labels_index(root)
     items: list[tuple[Path, int, float, str]] = []
-    specs = (
+    specs: list[tuple[str, int, float]] = [
         ("neg", 0, 1.0),
         ("hard_neg", 0, float(hard_neg_weight)),
         ("wake", 1, 1.0),
-    )
+    ]
+    if include_synth:
+        specs.extend(
+            [
+                ("hard_neg_synth", 0, float(hard_neg_weight)),
+                ("hard_neg_mined", 0, float(hard_neg_mined_weight)),
+                ("wake_synth", 1, 1.0),
+            ]
+        )
+
     for folder_name, label_idx, weight in specs:
         folder = root / folder_name
-        if folder.exists():
-            for wav in sorted(folder.glob("*.wav")):
-                items.append((wav, label_idx, weight, folder_name))
+        if not folder.exists():
+            continue
+        for wav in sorted(folder.glob("*.wav")):
+            rec = labels_idx.get(wav.name)
+            if rec is not None and rec.get("quarantined") is True and folder_name in ("neg", "hard_neg"):
+                continue
+            items.append((wav, label_idx, weight, folder_name))
     return items
+
+
+def apply_spec_augment(
+    feats: np.ndarray,
+    max_freq_mask: int = 6,
+    max_time_mask: int = 12,
+    num_masks: int = 1,
+    rng: np.random.Generator | None = None,
+) -> np.ndarray:
+    """Apply random frequency and time masking to `[C, F, T]` features."""
+    out = feats.copy()
+    _c, n_freq, n_time = out.shape
+    gen = rng if rng is not None else np.random.default_rng()
+    for _ in range(num_masks):
+        if max_freq_mask > 0 and n_freq > 1:
+            fw = int(gen.integers(0, min(max_freq_mask, n_freq - 1) + 1))
+            if fw > 0:
+                f0 = int(gen.integers(0, n_freq - fw + 1))
+                out[:, f0 : f0 + fw, :] = 0.0
+        if max_time_mask > 0 and n_time > 1:
+            tw = int(gen.integers(0, min(max_time_mask, n_time - 1) + 1))
+            if tw > 0:
+                t0 = int(gen.integers(0, n_time - tw + 1))
+                out[:, :, t0 : t0 + tw] = 0.0
+    return out
+
+
+class FocalLoss(nn.Module):
+    """Binary/multi-class Focal Loss with configurable false-positive penalty."""
+
+    def __init__(self, gamma: float = 2.0, fp_penalty: float = 5.0, reduction: str = "none") -> None:
+        super().__init__()
+        self.gamma = float(gamma)
+        self.fp_penalty = float(fp_penalty)
+        self.reduction = reduction
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        ce = F.cross_entropy(logits, targets, reduction="none")
+        pt = torch.exp(-ce)
+        focal_term = (1.0 - pt).pow(self.gamma)
+        # Penalize true-negative (label==0) misclassifications higher to suppress false alarms
+        alpha = torch.where(targets == 0, logits.new_tensor(self.fp_penalty), logits.new_tensor(1.0))
+        loss = alpha * focal_term * ce
+        if self.reduction == "mean":
+            return loss.mean()
+        if self.reduction == "sum":
+            return loss.sum()
+        return loss
 
 
 class StereoWakeDataset(Dataset):
@@ -36,13 +130,53 @@ class StereoWakeDataset(Dataset):
         items: list[tuple[Path, int, float, str]],
         window_frames: int = 98,
         augment: bool = False,
+        t_end_map: dict[str, float] | None = None,
+        jitter_ms: float = 150.0,
+        spec_augment: bool = True,
     ) -> None:
         self.window_frames = window_frames
         self.items = items
         self.augment = augment
+        self.t_end_map = t_end_map or {}
+        self.jitter_ms = float(jitter_ms)
+        self.spec_augment = spec_augment
 
     def __len__(self) -> int:
         return len(self.items)
+
+    def _crop_or_pad(self, feats: np.ndarray, t_end: float | None) -> np.ndarray:
+        t = feats.shape[2]
+        if t < self.window_frames:
+            missing = self.window_frames - t
+            if self.augment and missing > 0:
+                left_pad = int(np.random.randint(0, missing + 1))
+                right_pad = missing - left_pad
+                return np.concatenate(
+                    [
+                        np.zeros((feats.shape[0], feats.shape[1], left_pad), dtype=np.float32),
+                        feats,
+                        np.zeros((feats.shape[0], feats.shape[1], right_pad), dtype=np.float32),
+                    ],
+                    axis=2,
+                )
+            pad = np.zeros((feats.shape[0], feats.shape[1], missing), dtype=np.float32)
+            return np.concatenate([feats, pad], axis=2)
+
+        if t == self.window_frames:
+            return feats
+
+        if t_end is not None:
+            end_frame = int(round(t_end * SAMPLE_RATE / HOP_LENGTH))
+            if self.augment and self.jitter_ms > 0.0:
+                jitter_frames = int(round(self.jitter_ms / 1000.0 * SAMPLE_RATE / HOP_LENGTH))
+                end_frame += int(np.random.randint(-jitter_frames, jitter_frames + 1))
+            trailing_margin = min(10, self.window_frames // 6)
+            start = end_frame - (self.window_frames - trailing_margin)
+            start = max(0, min(t - self.window_frames, start))
+            return feats[:, :, start : start + self.window_frames]
+
+        start = int(np.random.randint(0, t - self.window_frames + 1)) if self.augment else 0
+        return feats[:, :, start : start + self.window_frames]
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, int, float, str]:
         wav_path, label, weight, source = self.items[idx]
@@ -62,41 +196,56 @@ class StereoWakeDataset(Dataset):
                 audio = audio + np.random.normal(0.0, noise_std, size=audio.shape).astype(np.float32)
 
         feats = extract_dual_channel_features(audio)
-        t = feats.shape[2]
-        if t < self.window_frames:
-            pad = np.zeros((feats.shape[0], feats.shape[1], self.window_frames - t), dtype=np.float32)
-            if self.augment and (self.window_frames - t) > 0:
-                left_pad = int(np.random.randint(0, self.window_frames - t + 1))
-                right_pad = (self.window_frames - t) - left_pad
-                feats = np.concatenate(
-                    [
-                        np.zeros((feats.shape[0], feats.shape[1], left_pad), dtype=np.float32),
-                        feats,
-                        np.zeros((feats.shape[0], feats.shape[1], right_pad), dtype=np.float32),
-                    ],
-                    axis=2,
-                )
-            else:
-                feats = np.concatenate([feats, pad], axis=2)
-        elif t > self.window_frames:
-            start = int(np.random.randint(0, t - self.window_frames + 1)) if self.augment else 0
-            feats = feats[:, :, start : start + self.window_frames]
+        t_end = self.t_end_map.get(wav_path.name)
+        feats = self._crop_or_pad(feats, t_end=t_end)
+        if self.augment and self.spec_augment:
+            feats = apply_spec_augment(feats)
 
         return torch.from_numpy(feats), label, weight, source
+
+
+def _item_timestamp_ms(wav_path: Path, labels_idx: dict[str, dict[str, Any]]) -> float:
+    rec = labels_idx.get(wav_path.name)
+    ts = extract_timestamp_ms(wav_path.name, rec)
+    if ts is not None:
+        return ts
+    sidecar = load_sidecar(wav_path)
+    ts = extract_timestamp_ms(wav_path.name, sidecar)
+    if ts is not None:
+        return ts
+    return 0.0
 
 
 def split_items(
     items: list[tuple[Path, int, float, str]],
     val_split: float,
     seed: int,
+    split_mode: str = "chronological",
+    labels_idx: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[tuple[Path, int, float, str]], list[tuple[Path, int, float, str]]]:
-    """Stratified split by source bucket so val always gets examples from each class."""
+    """Split dataset chronologically (default, oldest -> newest) or stratified by bucket.
+
+    Synthetic and mined hard-negative items are always assigned to the training split.
+    """
     if val_split <= 0.0 or len(items) < 2:
         return list(items), []
 
+    real_items = [it for it in items if it[3] not in SYNTH_SOURCES]
+    synth_items = [it for it in items if it[3] in SYNTH_SOURCES]
+
+    if split_mode == "chronological":
+        idx = labels_idx or {}
+        ordered = sorted(real_items, key=lambda it: (_item_timestamp_ms(it[0], idx), it[0].name))
+        if len(ordered) < 2:
+            return ordered + synth_items, []
+        val_size = max(1, min(len(ordered) - 1, int(round(len(ordered) * val_split))))
+        train_out = ordered[:-val_size] + synth_items
+        val_out = ordered[-val_size:]
+        return train_out, val_out
+
     rng = random.Random(seed)
     buckets: dict[str, list[tuple[Path, int, float, str]]] = {}
-    for item in items:
+    for item in real_items:
         buckets.setdefault(item[3], []).append(item)
 
     train_out: list[tuple[Path, int, float, str]] = []
@@ -111,6 +260,7 @@ def split_items(
         val_out.extend(group[:val_size])
         train_out.extend(group[val_size:])
 
+    train_out.extend(synth_items)
     rng.shuffle(train_out)
     rng.shuffle(val_out)
     return train_out, val_out
@@ -145,11 +295,11 @@ def evaluate(
             correct += int((preds == y).sum().item())
             total += int(y.size(0))
             for pred, target, source in zip(preds.cpu().tolist(), y.cpu().tolist(), sources):
-                if source == "wake":
+                if source in ("wake", "wake_synth"):
                     wake_total += 1
                     if pred == 1:
                         wake_tp += 1
-                elif source == "hard_neg":
+                elif source in ("hard_neg", "hard_neg_synth", "hard_neg_mined"):
                     hard_neg_total += 1
                     if pred == 1:
                         hard_neg_fp += 1
@@ -184,43 +334,79 @@ def train(
     augment: bool = True,
     val_split: float = 0.15,
     seed: int = 42,
+    split_mode: str = "chronological",
+    include_synth: bool = True,
+    hard_neg_mined_weight: float = 4.0,
+    loss_name: str = "ce",
+    fp_penalty: float = 5.0,
+    focal_gamma: float = 2.0,
+    bf16: bool = False,
 ) -> None:
     torch.manual_seed(seed)
     np.random.seed(seed)
 
-    all_items = collect_items(data_dir, hard_neg_weight=hard_neg_weight)
+    labels_idx = _load_labels_index(data_dir)
+    all_items = collect_items(
+        data_dir,
+        hard_neg_weight=hard_neg_weight,
+        include_synth=include_synth,
+        hard_neg_mined_weight=hard_neg_mined_weight,
+    )
     if not all_items:
         raise RuntimeError(f"no WAV files found under {data_dir}/wake, {data_dir}/hard_neg, or {data_dir}/neg")
 
-    train_items, val_items = split_items(all_items, val_split=val_split, seed=seed)
+    train_items, val_items = split_items(
+        all_items,
+        val_split=val_split,
+        seed=seed,
+        split_mode=split_mode,
+        labels_idx=labels_idx,
+    )
     train_counts = _bucket_counts(train_items)
     val_counts = _bucket_counts(val_items)
 
     eff_wake_weight = wake_weight
     if eff_wake_weight is None:
-        n_neg_total = train_counts.get("neg", 0) + train_counts.get("hard_neg", 0)
-        n_wake = train_counts.get("wake", 0)
+        n_neg_total = (
+            train_counts.get("neg", 0)
+            + train_counts.get("hard_neg", 0)
+            + train_counts.get("hard_neg_synth", 0)
+            + train_counts.get("hard_neg_mined", 0)
+        )
+        n_wake = train_counts.get("wake", 0) + train_counts.get("wake_synth", 0)
         eff_wake_weight = min(10.0, n_neg_total / max(1, n_wake)) if n_wake > 0 else 1.0
 
     train_items = [
-        (p, y, float(eff_wake_weight) if src == "wake" else w, src)
+        (p, y, float(eff_wake_weight) if src in ("wake", "wake_synth") else w, src)
         for p, y, w, src in train_items
     ]
-    print(
-        f"split: train={train_counts} val={val_counts} "
-        f"wake_weight={eff_wake_weight:.2f} hard_neg_weight={hard_neg_weight:.2f} augment={augment}"
-    )
-
-    train_dataset = StereoWakeDataset(train_items, augment=augment)
-    val_dataset = StereoWakeDataset(val_items, augment=False) if val_items else None
+    t_end_map = {
+        name: float(rec["t_end"])
+        for name, rec in labels_idx.items()
+        if isinstance(rec.get("t_end"), (int, float))
+    }
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_bf16 = bool(bf16 and device.type == "cuda")
+    print(
+        f"split({split_mode}): train={train_counts} val={val_counts} "
+        f"wake_weight={eff_wake_weight:.2f} hard_neg_weight={hard_neg_weight:.2f} "
+        f"hard_neg_mined_weight={hard_neg_mined_weight:.2f} loss={loss_name} "
+        f"fp_penalty={fp_penalty:.2f} bf16={use_bf16} augment={augment}"
+    )
+
+    train_dataset = StereoWakeDataset(train_items, augment=augment, t_end_map=t_end_map)
+    val_dataset = StereoWakeDataset(val_items, augment=False, t_end_map=t_end_map) if val_items else None
+
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False) if val_dataset else None
 
     model = DualMicWakeNet().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    criterion = nn.CrossEntropyLoss(reduction="none")
+    if loss_name == "focal":
+        criterion: nn.Module = FocalLoss(gamma=focal_gamma, fp_penalty=fp_penalty, reduction="none")
+    else:
+        criterion = nn.CrossEntropyLoss(reduction="none")
 
     best_score = float("-inf")
     best_state = copy.deepcopy(model.state_dict())
@@ -235,9 +421,10 @@ def train(
             y = y.to(device)
             w = torch.as_tensor(w, dtype=torch.float32, device=device)
             optimizer.zero_grad()
-            logits = model(x)
-            per_sample = criterion(logits, y)
-            loss = (per_sample * w).mean()
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                logits = model(x)
+                per_sample = criterion(logits, y)
+                loss = (per_sample * w).mean()
             loss.backward()
             optimizer.step()
             total_loss += float(loss.item()) * y.size(0)
@@ -273,13 +460,22 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--hard-neg-weight", type=float, default=2.5)
+    parser.add_argument("--hard-neg-mined-weight", type=float, default=4.0)
     parser.add_argument(
         "--wake-weight",
         type=str,
         default="auto",
         help="Sample weight for wake class ('auto' for capped inverse frequency, or float)",
     )
-    parser.add_argument("--no-augment", action="store_true", help="Disable train-time gain/noise/shift augmentation")
+    parser.add_argument("--split-mode", choices=("chronological", "stratified"), default="chronological")
+    synth_grp = parser.add_mutually_exclusive_group()
+    synth_grp.add_argument("--include-synth", dest="include_synth", action="store_true", default=True)
+    synth_grp.add_argument("--no-synth", dest="include_synth", action="store_false")
+    parser.add_argument("--loss", choices=("ce", "focal"), default="ce")
+    parser.add_argument("--fp-penalty", type=float, default=5.0)
+    parser.add_argument("--focal-gamma", type=float, default=2.0)
+    parser.add_argument("--bf16", action="store_true", help="Enable CUDA bfloat16 autocast when available")
+    parser.add_argument("--no-augment", action="store_true", help="Disable train-time gain/noise/shift/SpecAugment")
     parser.add_argument("--val-split", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -295,6 +491,13 @@ def main() -> None:
         augment=not args.no_augment,
         val_split=args.val_split,
         seed=args.seed,
+        split_mode=args.split_mode,
+        include_synth=args.include_synth,
+        hard_neg_mined_weight=args.hard_neg_mined_weight,
+        loss_name=args.loss,
+        fp_penalty=args.fp_penalty,
+        focal_gamma=args.focal_gamma,
+        bf16=args.bf16,
     )
 
 
