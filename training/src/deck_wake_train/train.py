@@ -35,9 +35,11 @@ class StereoWakeDataset(Dataset):
         self,
         items: list[tuple[Path, int, float, str]],
         window_frames: int = 98,
+        augment: bool = False,
     ) -> None:
         self.window_frames = window_frames
         self.items = items
+        self.augment = augment
 
     def __len__(self) -> int:
         return len(self.items)
@@ -52,13 +54,33 @@ class StereoWakeDataset(Dataset):
         elif audio.shape[1] > 2:
             audio = audio[:, :2]
 
+        if self.augment:
+            gain = float(np.random.uniform(0.7, 1.3))
+            noise_std = float(np.random.uniform(0.0, 0.002))
+            audio = audio * gain
+            if noise_std > 0.0:
+                audio = audio + np.random.normal(0.0, noise_std, size=audio.shape).astype(np.float32)
+
         feats = extract_dual_channel_features(audio)
         t = feats.shape[2]
         if t < self.window_frames:
             pad = np.zeros((feats.shape[0], feats.shape[1], self.window_frames - t), dtype=np.float32)
-            feats = np.concatenate([feats, pad], axis=2)
+            if self.augment and (self.window_frames - t) > 0:
+                left_pad = int(np.random.randint(0, self.window_frames - t + 1))
+                right_pad = (self.window_frames - t) - left_pad
+                feats = np.concatenate(
+                    [
+                        np.zeros((feats.shape[0], feats.shape[1], left_pad), dtype=np.float32),
+                        feats,
+                        np.zeros((feats.shape[0], feats.shape[1], right_pad), dtype=np.float32),
+                    ],
+                    axis=2,
+                )
+            else:
+                feats = np.concatenate([feats, pad], axis=2)
         elif t > self.window_frames:
-            feats = feats[:, :, : self.window_frames]
+            start = int(np.random.randint(0, t - self.window_frames + 1)) if self.augment else 0
+            feats = feats[:, :, start : start + self.window_frames]
 
         return torch.from_numpy(feats), label, weight, source
 
@@ -68,16 +90,37 @@ def split_items(
     val_split: float,
     seed: int,
 ) -> tuple[list[tuple[Path, int, float, str]], list[tuple[Path, int, float, str]]]:
+    """Stratified split by source bucket so val always gets examples from each class."""
     if val_split <= 0.0 or len(items) < 2:
         return list(items), []
 
-    shuffled = list(items)
     rng = random.Random(seed)
-    rng.shuffle(shuffled)
-    val_size = int(round(len(shuffled) * val_split))
-    if val_size <= 0 or val_size >= len(shuffled):
-        return shuffled, []
-    return shuffled[val_size:], shuffled[:val_size]
+    buckets: dict[str, list[tuple[Path, int, float, str]]] = {}
+    for item in items:
+        buckets.setdefault(item[3], []).append(item)
+
+    train_out: list[tuple[Path, int, float, str]] = []
+    val_out: list[tuple[Path, int, float, str]] = []
+    for key in sorted(buckets):
+        group = list(buckets[key])
+        rng.shuffle(group)
+        if len(group) < 2:
+            train_out.extend(group)
+            continue
+        val_size = max(1, min(len(group) - 1, int(round(len(group) * val_split))))
+        val_out.extend(group[:val_size])
+        train_out.extend(group[val_size:])
+
+    rng.shuffle(train_out)
+    rng.shuffle(val_out)
+    return train_out, val_out
+
+
+def _bucket_counts(items: list[tuple[Path, int, float, str]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for _p, _y, _w, source in items:
+        counts[source] = counts.get(source, 0) + 1
+    return counts
 
 
 def evaluate(
@@ -137,6 +180,8 @@ def train(
     batch_size: int,
     lr: float,
     hard_neg_weight: float = 2.5,
+    wake_weight: float | None = None,
+    augment: bool = True,
     val_split: float = 0.15,
     seed: int = 42,
 ) -> None:
@@ -148,8 +193,26 @@ def train(
         raise RuntimeError(f"no WAV files found under {data_dir}/wake, {data_dir}/hard_neg, or {data_dir}/neg")
 
     train_items, val_items = split_items(all_items, val_split=val_split, seed=seed)
-    train_dataset = StereoWakeDataset(train_items)
-    val_dataset = StereoWakeDataset(val_items) if val_items else None
+    train_counts = _bucket_counts(train_items)
+    val_counts = _bucket_counts(val_items)
+
+    eff_wake_weight = wake_weight
+    if eff_wake_weight is None:
+        n_neg_total = train_counts.get("neg", 0) + train_counts.get("hard_neg", 0)
+        n_wake = train_counts.get("wake", 0)
+        eff_wake_weight = min(10.0, n_neg_total / max(1, n_wake)) if n_wake > 0 else 1.0
+
+    train_items = [
+        (p, y, float(eff_wake_weight) if src == "wake" else w, src)
+        for p, y, w, src in train_items
+    ]
+    print(
+        f"split: train={train_counts} val={val_counts} "
+        f"wake_weight={eff_wake_weight:.2f} hard_neg_weight={hard_neg_weight:.2f} augment={augment}"
+    )
+
+    train_dataset = StereoWakeDataset(train_items, augment=augment)
+    val_dataset = StereoWakeDataset(val_items, augment=False) if val_items else None
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
@@ -210,9 +273,17 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--hard-neg-weight", type=float, default=2.5)
+    parser.add_argument(
+        "--wake-weight",
+        type=str,
+        default="auto",
+        help="Sample weight for wake class ('auto' for capped inverse frequency, or float)",
+    )
+    parser.add_argument("--no-augment", action="store_true", help="Disable train-time gain/noise/shift augmentation")
     parser.add_argument("--val-split", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    wake_w = None if args.wake_weight.strip().lower() == "auto" else float(args.wake_weight)
     train(
         args.data_dir,
         args.out,
@@ -220,6 +291,8 @@ def main() -> None:
         args.batch_size,
         args.lr,
         hard_neg_weight=args.hard_neg_weight,
+        wake_weight=wake_w,
+        augment=not args.no_augment,
         val_split=args.val_split,
         seed=args.seed,
     )

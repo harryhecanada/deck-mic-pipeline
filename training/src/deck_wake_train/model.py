@@ -60,7 +60,7 @@ def export_onnx(
     model: nn.Module,
     out_path: Path,
     window_frames: int = 98,
-    opset_version: int = 17,
+    opset_version: int = 18,
 ) -> None:
     model.eval()
     dummy = torch.zeros(1, NUM_CHANNELS, N_MELS, window_frames, dtype=torch.float32)
