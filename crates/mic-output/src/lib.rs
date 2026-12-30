@@ -82,20 +82,17 @@ pub fn build_playback_command(
         PlaybackBackend::PipeWire => {
             let mut args = vec!["--playback".into()];
             if let Some(t) = target.filter(|s| !s.is_empty()) {
-                args.push("--target".into());
+                args.push("-d".into());
                 args.push(t.into());
             }
             args.extend([
                 "--raw".into(),
-                "--format".into(),
-                "s16".into(),
-                "--rate".into(),
-                rate,
-                "--channels".into(),
-                ch,
-                "-".into(),
+                "--format=s16le".into(),
+                format!("--rate={rate}"),
+                format!("--channels={ch}"),
+                "--latency-msec=150".into(),
             ]);
-            ("pw-cat".into(), args)
+            ("pacat".into(), args)
         }
         PlaybackBackend::Alsa => {
             let mut args = Vec::with_capacity(11);
@@ -437,21 +434,18 @@ mod tests {
             16_000,
             1,
         );
-        assert_eq!(prog, "pw-cat");
+        assert_eq!(prog, "pacat");
         assert_eq!(
             args,
             vec![
                 "--playback",
-                "--target",
+                "-d",
                 "deck_farfield_sink",
                 "--raw",
-                "--format",
-                "s16",
-                "--rate",
-                "16000",
-                "--channels",
-                "1",
-                "-",
+                "--format=s16le",
+                "--rate=16000",
+                "--channels=1",
+                "--latency-msec=150",
             ]
         );
 
