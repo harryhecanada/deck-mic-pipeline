@@ -1,0 +1,19 @@
+/target
+**/*.rs.bk
+*.pdb
+Cargo.lock
+
+# Python / training
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+training/dist/
+training/build/
+training/data/
+training/checkpoints/
+*.onnx
+*.pt
+*.wav
+
+.DS_Store

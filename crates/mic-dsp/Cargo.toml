@@ -1,0 +1,15 @@
+[package]
+name = "mic-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+live-audio = ["dep:cpal"]
+
+[dependencies]
+cpal = { workspace = true, optional = true }
+hound.workspace = true
+rustfft.workspace = true
+thiserror.workspace = true

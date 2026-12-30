@@ -1,0 +1,20 @@
+[package]
+name = "mic-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "deck-mic"
+path = "src/main.rs"
+
+[features]
+default = []
+live-audio = ["mic-dsp/live-audio"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+mic-dsp = { path = "../mic-dsp" }
+mic-output = { path = "../mic-output" }
+serde_json.workspace = true
