@@ -1,3 +1,5 @@
+mod collector;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -107,6 +109,8 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = CliBackend::Pipewire)]
         backend: CliBackend,
     },
+    /// Run the always-on VAD-gated stereo utterance collector
+    Collect(collector::CollectArgs),
     /// Print a PipeWire virtual-source configuration snippet for the beamformed mic
     PrintPipewireConf {
         #[arg(long, default_value = DEFAULT_VIRTUAL_SOURCE)]
@@ -541,6 +545,9 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Collect(args) => {
+            collector::run_collect(&args)?;
+        }
         Commands::PrintPipewireConf {
             virtual_source_name,
             capture_device,
@@ -635,6 +642,45 @@ mod tests {
                 assert_eq!(virtual_sink, "deck_farfield_sink");
                 assert!(stdout);
                 assert_eq!(max_secs, Some(1.5));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::parse_from([
+            "deck-mic",
+            "collect",
+            "--out",
+            "/tmp/inbox",
+            "--threshold-db",
+            "-35.5",
+            "--pre-roll-ms",
+            "300",
+            "--post-roll-ms",
+            "500",
+            "--min-clip-ms",
+            "250",
+            "--max-clip-ms",
+            "4000",
+            "--max-disk-mb",
+            "256",
+            "--max-secs",
+            "10.0",
+            "--wav-in",
+            "/tmp/in.wav",
+        ]);
+        match cli.command {
+            Commands::Collect(args) => {
+                assert_eq!(args.out, PathBuf::from("/tmp/inbox"));
+                assert_eq!(args.device, DEFAULT_DECK_MIC);
+                assert_eq!(args.backend, CliBackend::Pipewire);
+                assert!((args.threshold_db - (-35.5)).abs() < 1e-6);
+                assert_eq!(args.pre_roll_ms, 300);
+                assert_eq!(args.post_roll_ms, 500);
+                assert_eq!(args.min_clip_ms, 250);
+                assert_eq!(args.max_clip_ms, 4000);
+                assert_eq!(args.max_disk_mb, 256);
+                assert_eq!(args.max_secs, Some(10.0));
+                assert_eq!(args.wav_in, Some(PathBuf::from("/tmp/in.wav")));
             }
             other => panic!("unexpected command: {other:?}"),
         }

@@ -24,7 +24,7 @@ Publishes a cleaned 16 kHz mono far-field stream as a standard PipeWire/ALSA vir
 
 - `crates/mic-dsp` owns `DcFilter`, `Downsampler3x` (48 kHz to 16 kHz), `GccPhatBeamformer`, `StereoRingBuffer`, 5-channel `DualChannelFeatures` (16 kHz, FFT 512, hop 160, 40 mels: `[L_mel, R_mel, ILD, cos(IPD), sin(IPD)]`), stereo WAV I/O, and `SubprocessStereoCapture` (`pw-record --raw` / `arecord`, plus optional `cpal` behind `live-audio`).
 - `crates/mic-output` owns `VirtualMicSink`, `PipeWireVirtualMic` (`pactl` idempotent setup), `PipeWirePlaybackSink` (`pw-cat --playback --raw` / `aplay`), `StdoutPcmSink`, and `PipeWireLoopbackConfig`.
-- `crates/mic-cli` (`deck-mic`) provides `setup-virtual-mic`, `mic-check`, `record-sample`, `run-pipeline`, and `print-pipewire-conf`.
+- `crates/mic-cli` (`deck-mic`) provides `setup-virtual-mic`, `mic-check`, `record-sample`, `run-pipeline`, `collect`, and `print-pipewire-conf`.
 - `training/` contains the PyTorch dual-mic far-field RIR simulator (`pyroomacoustics`), feature extractor matching `crates/mic-dsp`, `DualMicWakeNet`, and ONNX opset 17 export (designed for GPU training on `homepc`).
 
 ## Agentic Workflow & Multi-Developer Guide
@@ -47,6 +47,29 @@ Publishes a cleaned 16 kHz mono far-field stream as a standard PipeWire/ALSA vir
    ```bash
    ssh steamdeck '/usr/bin/deck-mic mic-check --duration-secs 2 --json'
    ssh steamdeck 'journalctl --user -u deck-mic-pipeline.service -n 5 --no-pager'
+   ```
+
+## Voice Training Mode
+
+An end-to-end loop for collecting real room audio, classifying utterances into `wake` / `hard_neg` / `neg` / `ambiguous`, and training with higher loss weight on hard negatives:
+
+1. **Collect VAD-gated stereo utterances** (`16 kHz s16le` WAV + JSON sidecar + `manifest.jsonl`, FIFO disk cap):
+   ```bash
+   deck-mic collect --out ~/wake-training/inbox --threshold-db -38 --max-disk-mb 1024
+   # Offline test over an existing stereo WAV:
+   deck-mic collect --wav-in sample_48k.wav --out /tmp/inbox
+   ```
+2. **Classify clips (two-stage: optional ASR + heuristic / OpenRouter / CLI agent):**
+   ```bash
+   python3 -m deck_wake_train.classify --inbox ~/wake-training/inbox --dataset-dir ~/wake-training/dataset --asr faster-whisper --classifier heuristic
+   # Or use OpenRouter (requires OPENROUTER_API_KEY in env):
+   python3 -m deck_wake_train.classify --inbox ~/wake-training/inbox --dataset-dir ~/wake-training/dataset --asr faster-whisper --classifier openrouter --model deepseek/deepseek-v4.1-flash-1214
+   # Or plug in any external CLI returning JSON {label, confidence, reason}:
+   python3 -m deck_wake_train.classify --inbox ~/wake-training/inbox --dataset-dir ~/wake-training/dataset --classifier cli --classifier-cmd "my-agent-classify"
+   ```
+3. **Train with `hard_neg` weighting and validation FPR tracking:**
+   ```bash
+   python3 -m deck_wake_train.train --data-dir ~/wake-training/dataset --out wake_dualmic.onnx --hard-neg-weight 2.5 --val-split 0.15 --seed 42
    ```
 
 ## CLI Examples
