@@ -305,6 +305,56 @@ class TestNumpyHelpers(unittest.TestCase):
         sil_rms = float(np.sqrt(np.mean(norm_sil**2)))
         self.assertLess(sil_rms, NORM_TARGET_RMS * 0.2)
 
+    def test_dc_offset_invariance(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        from deck_wake_train.features import (
+            WINDOW_SAMPLES,
+            extract_dual_channel_features,
+            normalize_stereo_rms,
+        )
+
+        runtime_path = Path(__file__).resolve().parents[2] / "runtime" / "deck-wake-dualmic"
+        loader = importlib.machinery.SourceFileLoader("deck_wake_dualmic_dc", str(runtime_path))
+        spec = importlib.util.spec_from_loader("deck_wake_dualmic_dc", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        rng = np.random.default_rng(17)
+        t = np.arange(WINDOW_SAMPLES, dtype=np.float32) / 16000.0
+        sig_l = 0.015 * np.sin(2.0 * np.pi * 520.0 * t) + 0.002 * rng.standard_normal(WINDOW_SAMPLES).astype(np.float32)
+        sig_r = 0.012 * np.sin(2.0 * np.pi * 520.0 * t + 0.3) + 0.002 * rng.standard_normal(WINDOW_SAMPLES).astype(np.float32)
+        stereo = np.stack([sig_l, sig_r], axis=1).astype(np.float32)
+        stereo = stereo - np.mean(stereo, axis=0, keepdims=True)
+
+        dc_small = np.array([[-0.000269, -0.000271]], dtype=np.float32)
+        dc_large = np.array([[0.015, -0.025]], dtype=np.float32)
+
+        for dc in (dc_small, dc_large):
+            biased = stereo + dc
+            np.testing.assert_allclose(normalize_stereo_rms(stereo), normalize_stereo_rms(biased), atol=1e-5)
+            np.testing.assert_allclose(
+                extract_dual_channel_features(stereo, normalize=True),
+                extract_dual_channel_features(biased, normalize=True),
+                atol=5e-4,
+            )
+            np.testing.assert_allclose(
+                extract_dual_channel_features(stereo, normalize=False),
+                extract_dual_channel_features(biased, normalize=False),
+                atol=5e-4,
+            )
+            np.testing.assert_allclose(
+                mod.extract_dual_channel_features(biased, normalize=True),
+                extract_dual_channel_features(stereo, normalize=True),
+                atol=5e-4,
+            )
+
+        # Pure DC signal must collapse to zero after DC removal (not trip RMS floor/norm).
+        dc_only = np.broadcast_to(dc_large, (WINDOW_SAMPLES, 2)).copy()
+        self.assertLess(float(np.sqrt(np.mean(normalize_stereo_rms(dc_only) ** 2))), 1e-6)
+
     def test_runtime_feature_and_trigger_parity(self) -> None:
         import importlib.machinery
         import importlib.util

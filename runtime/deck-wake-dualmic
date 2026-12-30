@@ -94,10 +94,11 @@ def normalize_stereo_rms(
     target_rms: float = NORM_TARGET_RMS,
     floor_rms: float = NORM_FLOOR_RMS,
 ) -> np.ndarray:
-    """Silence-safe RMS normalization preserving ILD and IPD."""
+    """Remove per-channel DC offset and apply silence-safe RMS normalization."""
     arr = np.asarray(stereo_16k, dtype=np.float32)
     if arr.size == 0:
         return arr
+    arr = arr - np.mean(arr, axis=0, keepdims=True, dtype=np.float64).astype(np.float32)
     rms = float(np.sqrt(np.mean(arr * arr)))
     scale = float(target_rms) / max(rms, float(floor_rms))
     return arr * np.float32(scale)
@@ -120,6 +121,8 @@ def extract_dual_channel_features(
     audio = np.asarray(stereo_16k, dtype=np.float32)
     if normalize:
         audio = normalize_stereo_rms(audio, target_rms=target_rms, floor_rms=floor_rms)
+    else:
+        audio = audio - np.mean(audio, axis=0, keepdims=True, dtype=np.float64).astype(np.float32)
 
     n_frames = (n_samples - N_FFT) // HOP_LENGTH + 1
     frames_l = np.lib.stride_tricks.sliding_window_view(audio[:, 0], N_FFT)[::HOP_LENGTH][:n_frames]
@@ -242,12 +245,13 @@ def run_test_wav(args: argparse.Namespace) -> int:
     probs: list[float] = []
     hits: list[dict[str, float]] = []
     for t_s, win in windows:
-        rms = float(np.sqrt(np.mean(win * win)))
+        win_ac = win - np.mean(win, axis=0, keepdims=True, dtype=np.float64).astype(np.float32)
+        rms = float(np.sqrt(np.mean(win_ac * win_ac)))
         if rms < args.min_rms:
             prob = 0.0
         else:
             feats = extract_dual_channel_features(
-                win,
+                win_ac,
                 normalize=not args.no_normalize,
                 target_rms=args.norm_target_rms,
                 floor_rms=args.norm_floor_rms,
@@ -258,11 +262,12 @@ def run_test_wav(args: argparse.Namespace) -> int:
         if state.step(prob):
             hits.append({"t_s": round(t_s, 3), "prob": round(prob, 4), "rms": round(rms, 5)})
 
+    audio_ac = audio - np.mean(audio, axis=0, keepdims=True, dtype=np.float64).astype(np.float32) if audio.size else audio
     payload: dict[str, Any] = {
         "wav": str(args.test_wav),
         "gain": args.gain,
         "duration_s": round(n / float(SAMPLE_RATE), 3),
-        "rms": round(float(np.sqrt(np.mean(audio * audio))) if audio.size else 0.0, 5),
+        "rms": round(float(np.sqrt(np.mean(audio_ac * audio_ac))) if audio_ac.size else 0.0, 5),
         "threshold": args.threshold,
         "patience": args.patience,
         "cooldown_ms": args.cooldown_ms,
@@ -366,12 +371,13 @@ def run_live(args: argparse.Namespace) -> int:
                     filled = min(WINDOW_SAMPLES, filled + hop_samples)
                     continue
 
-                rms = float(np.sqrt(np.mean(ring * ring)))
+                win_ac = ring - np.mean(ring, axis=0, keepdims=True, dtype=np.float64).astype(np.float32)
+                rms = float(np.sqrt(np.mean(win_ac * win_ac)))
                 if rms < args.min_rms:
                     prob = 0.0
                 else:
                     feats = extract_dual_channel_features(
-                        ring,
+                        win_ac,
                         normalize=not args.no_normalize,
                         target_rms=args.norm_target_rms,
                         floor_rms=args.norm_floor_rms,

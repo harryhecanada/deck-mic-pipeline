@@ -70,14 +70,16 @@ def normalize_stereo_rms(
     target_rms: float = NORM_TARGET_RMS,
     floor_rms: float = NORM_FLOOR_RMS,
 ) -> np.ndarray:
-    """Silence-safe RMS normalization preserving ILD and IPD.
+    """Remove per-channel DC offset and apply silence-safe RMS normalization.
 
-    Scales both channels by the same scalar `target_rms / max(rms, floor_rms)` so
-    quiet-to-loud speech becomes loudness-invariant without amplifying silence.
+    Subtracts each channel's window mean before computing RMS and scales both
+    channels by the same scalar `target_rms / max(rms, floor_rms)` so ILD and
+    IPD remain invariant without amplifying silence or DC bias.
     """
     arr = np.asarray(stereo_16k, dtype=np.float32)
     if arr.size == 0:
         return arr
+    arr = arr - np.mean(arr, axis=0, keepdims=True, dtype=np.float64).astype(np.float32)
     rms = float(np.sqrt(np.mean(arr * arr)))
     scale = float(target_rms) / max(rms, float(floor_rms))
     return arr * np.float32(scale)
@@ -92,8 +94,9 @@ def extract_dual_channel_features(
     """Extract `[5, N_MELS, T]` features from stereo 16 kHz audio of shape `(N, 2)`.
 
     Channel order: `[left_log_mel, right_log_mel, ILD, cos(IPD), sin(IPD)]`.
-    When `normalize=True` (default), applies silence-safe RMS normalization on the
-    provided window before the FFT so ILD and IPD remain invariant.
+    Always removes per-channel DC offset on the provided window. When
+    `normalize=True` (default), applies silence-safe RMS normalization before
+    the FFT so ILD and IPD remain invariant.
     """
     if stereo_16k.ndim != 2 or stereo_16k.shape[1] != 2:
         raise ValueError(f"expected stereo shape (N, 2), got {stereo_16k.shape}")
@@ -105,6 +108,8 @@ def extract_dual_channel_features(
     audio = np.asarray(stereo_16k, dtype=np.float32)
     if normalize:
         audio = normalize_stereo_rms(audio, target_rms=target_rms, floor_rms=floor_rms)
+    else:
+        audio = audio - np.mean(audio, axis=0, keepdims=True, dtype=np.float64).astype(np.float32)
 
     n_frames = (n_samples - N_FFT) // HOP_LENGTH + 1
     frames_l = np.lib.stride_tricks.sliding_window_view(audio[:, 0], N_FFT)[::HOP_LENGTH][:n_frames]
