@@ -62,7 +62,14 @@ def transcribe_faster_whisper(wav_path: Path) -> str:
         ) from exc
 
     model = _get_whisper_model(WhisperModel)
-    segments, _info = model.transcribe(str(wav_path), beam_size=1, vad_filter=True)
+    try:
+        import soundfile as sf  # type: ignore
+
+        audio, _sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
+        mono = audio.mean(axis=1)
+        segments, _info = model.transcribe(mono, beam_size=1, vad_filter=True)
+    except ImportError:
+        segments, _info = model.transcribe(str(wav_path), beam_size=1, vad_filter=True)
     return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
 
 
