@@ -17,3 +17,4 @@ training/checkpoints/
 *.wav
 
 .DS_Store
+.superpowers/
