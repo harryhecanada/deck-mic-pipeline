@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,48 @@ DEFAULT_SAMPLE_RATE = 16_000
 DEFAULT_HOP_LENGTH = 160
 DEFAULT_WINDOW_FRAMES = 98
 DEFAULT_HOP_FRAMES = 8  # 8 * 160 / 16000 = 80 ms
+EXCLUDED_MINE_DIRS = frozenset(
+    {"wake", "wake_synth", "hard_neg_mined", "hard_neg_synth", "ambiguous"}
+)
+
+
+def _discover_wav_files(input_dir: Path, out_dir: Path | None = None) -> list[Path]:
+    """Recursively find WAV files under `input_dir`, skipping excluded and output buckets."""
+    out_resolved = out_dir.resolve() if out_dir is not None else None
+    wavs: list[Path] = []
+    for root, dirnames, filenames in os.walk(input_dir, followlinks=False):
+        root_path = Path(root)
+        if out_resolved is not None and root_path.resolve() == out_resolved:
+            dirnames[:] = []
+            continue
+
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d.lower() in EXCLUDED_MINE_DIRS or d.startswith("."):
+                continue
+            if out_resolved is not None and (root_path / d).resolve() == out_resolved:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            wav_path = root_path / fname
+            if wav_path.suffix.lower() == ".wav":
+                wavs.append(wav_path)
+    return sorted(wavs)
+
+
+def _is_masked(wav_path: Path, input_dir: Path, masked: set[str]) -> bool:
+    rel = wav_path.relative_to(input_dir).as_posix()
+    return wav_path.name in masked or rel in masked
+
+
+def _output_clip_name(wav_path: Path, input_dir: Path, hit_idx: int, start_frame: int) -> str:
+    rel = wav_path.relative_to(input_dir).as_posix()
+    if wav_path.parent != input_dir:
+        digest = hashlib.sha1(rel.encode("utf-8")).hexdigest()[:6]
+        return f"{wav_path.stem}_{digest}_hn_{hit_idx:03d}_f{start_frame}.wav"
+    return f"{wav_path.stem}_hn_{hit_idx:03d}_f{start_frame}.wav"
 
 
 def _softmax_wake_prob(logits: Any) -> float:
@@ -105,13 +149,13 @@ def mine_hard_negatives(
     out_dir.mkdir(parents=True, exist_ok=True)
     mined_jsonl = out_dir / "mined.jsonl"
 
-    wavs = sorted(input_dir.glob("*.wav"))
+    wavs = _discover_wav_files(input_dir, out_dir=out_dir)
     counts = {"scanned": 0, "skipped": 0, "mined": 0}
     win_samples = (window_frames - 1) * HOP_LENGTH + 512
 
     with mined_jsonl.open("w", encoding="utf-8") as mf:
         for wav_path in wavs:
-            if wav_path.name in masked:
+            if _is_masked(wav_path, input_dir, masked):
                 counts["skipped"] += 1
                 continue
 
@@ -153,13 +197,13 @@ def mine_hard_negatives(
                     pad = np.zeros((win_samples - seg.shape[0], 2), dtype=np.float32)
                     seg = np.concatenate([seg, pad], axis=0)
 
-                out_name = f"{wav_path.stem}_hn_{hit_idx:03d}_f{start_frame}.wav"
+                out_name = _output_clip_name(wav_path, input_dir, hit_idx, start_frame)
                 sf.write(str(out_dir / out_name), seg, SAMPLE_RATE, subtype="PCM_16")
                 counts["mined"] += 1
 
                 rec = {
                     "wav": out_name,
-                    "source_wav": wav_path.name,
+                    "source_wav": wav_path.relative_to(input_dir).as_posix(),
                     "start_frame": start_frame,
                     "start_ms": round(start_frame * HOP_LENGTH / SAMPLE_RATE * 1000.0, 1),
                     "p_wake": round(score, 4),

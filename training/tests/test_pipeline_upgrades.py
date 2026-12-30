@@ -36,7 +36,12 @@ from deck_wake_train.classify import (  # noqa: E402
     find_wake_t_end,
 )
 from deck_wake_train.eval_streaming import count_triggers, evaluate_stream_scores  # noqa: E402
-from deck_wake_train.mine_hard_negs import find_hard_negative_windows  # noqa: E402
+from deck_wake_train.mine_hard_negs import (  # noqa: E402
+    _discover_wav_files,
+    _is_masked,
+    _output_clip_name,
+    find_hard_negative_windows,
+)
 
 
 class TestClassifyUpgrades(unittest.TestCase):
@@ -156,6 +161,116 @@ class TestStreamingAndMining(unittest.TestCase):
         probs = [0.05, 0.25, 0.30, 0.40, 0.10, 0.10, 0.10, 0.10, 0.35]
         hits = find_hard_negative_windows(probs, hop_frames=8, threshold=0.15, min_gap_ms=500.0)
         self.assertEqual(hits, [(8, 0.25), (64, 0.35)])
+
+    def test_discover_wav_files_recursive_skips_excluded_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for d in (
+                "neg",
+                "hard_neg/sub",
+                "wake",
+                "wake_synth",
+                "hard_neg_mined",
+                "hard_neg_synth",
+                "ambiguous",
+            ):
+                (root / d).mkdir(parents=True)
+            for rel in (
+                "root.wav",
+                "neg/a.wav",
+                "hard_neg/sub/b.wav",
+                "wake/skip1.wav",
+                "wake_synth/skip2.wav",
+                "hard_neg_mined/skip3.wav",
+                "hard_neg_synth/skip4.wav",
+                "ambiguous/skip5.wav",
+            ):
+                (root / rel).write_bytes(b"RIFF")
+
+            found = [p.relative_to(root).as_posix() for p in _discover_wav_files(root)]
+            self.assertEqual(found, ["hard_neg/sub/b.wav", "neg/a.wav", "root.wav"])
+
+    def test_discover_wav_files_uppercase_nested_excluded_and_out_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "mined_out"
+            for d in ("neg", "neg/wake", "neg/.hidden", "mined_out", "hard_neg/sub"):
+                (root / d).mkdir(parents=True)
+            for rel in (
+                "neg/upper.WAV",
+                "neg/wake/a.wav",
+                "neg/.hidden/secret.wav",
+                "mined_out/self.wav",
+                "hard_neg/sub/ok.wav",
+            ):
+                (root / rel).write_bytes(b"RIFF")
+
+            found = [
+                p.relative_to(root).as_posix()
+                for p in _discover_wav_files(root, out_dir=out_dir)
+            ]
+            self.assertEqual(found, ["hard_neg/sub/ok.wav", "neg/upper.WAV"])
+
+    def test_output_clip_name_disambiguates_colliding_stems(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = {
+                _output_clip_name(root / "clip1.wav", root, 0, 8),
+                _output_clip_name(root / "neg" / "clip1.wav", root, 0, 8),
+                _output_clip_name(root / "hard_neg" / "sub" / "clip1.wav", root, 0, 8),
+            }
+            self.assertEqual(len(names), 3)
+
+    def test_is_masked_checks_basename_and_relative_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p1 = root / "neg" / "clip1.wav"
+            p2 = root / "hard_neg" / "clip1.wav"
+            p3 = root / "other" / "clip2.wav"
+            masked = {"neg/clip1.wav", "clip2.wav"}
+            self.assertTrue(_is_masked(p1, root, masked))
+            self.assertFalse(_is_masked(p2, root, masked))
+            self.assertTrue(_is_masked(p3, root, masked))
+
+
+class TestSynthHelpers(unittest.TestCase):
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_voices_for_phrase_filters_by_script(self) -> None:
+        from deck_wake_train.synth_dataset import _voices_for_phrase
+
+        mixed_voices = [
+            "zh-CN-XiaoxiaoNeural",
+            "zh-CN-YunxiNeural",
+            "en-US-AriaNeural",
+            "en-US-GuyNeural",
+        ]
+        self.assertEqual(
+            _voices_for_phrase("画画", mixed_voices),
+            ["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural"],
+        )
+        # CJK Extension A (\u3400..\u4dbf) and Compatibility Ideographs (\uf900..\ufaff)
+        self.assertEqual(
+            _voices_for_phrase("\u3400", mixed_voices),
+            ["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural"],
+        )
+        self.assertEqual(
+            _voices_for_phrase("\uf900", mixed_voices),
+            ["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural"],
+        )
+        self.assertEqual(
+            _voices_for_phrase("huahua", mixed_voices),
+            ["en-US-AriaNeural", "en-US-GuyNeural"],
+        )
+        # Fallback to full list when no matching script voices exist.
+        self.assertEqual(
+            _voices_for_phrase("画画", ["en-US-AriaNeural"]),
+            ["en-US-AriaNeural"],
+        )
+        self.assertEqual(
+            _voices_for_phrase("huahua", ["zh-CN-XiaoxiaoNeural"]),
+            ["zh-CN-XiaoxiaoNeural"],
+        )
+        self.assertEqual(_voices_for_phrase("画画", []), [])
 
 
 @unittest.skipIf(np is None, "numpy not installed")

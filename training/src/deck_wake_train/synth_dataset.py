@@ -128,16 +128,50 @@ def _decode_to_mono_16k(audio_path: Path, sample_rate: int = SAMPLE_RATE) -> np.
             wav_tmp.unlink(missing_ok=True)
 
 
-async def _synthesize_edge_tts(phrase: str, voice: str, out_mp3: Path, rate: str = "+0%") -> None:
+async def _synthesize_edge_tts(
+    phrase: str,
+    voice: str,
+    out_mp3: Path,
+    rate: str = "+0%",
+    max_attempts: int = 3,
+    backoff_s: float = 0.5,
+) -> None:
     edge_tts = _ensure_edge_tts()
-    communicate = edge_tts.Communicate(phrase, voice=voice, rate=rate)
-    await communicate.save(str(out_mp3))
+    for attempt in range(1, max_attempts + 1):
+        try:
+            communicate = edge_tts.Communicate(phrase, voice=voice, rate=rate)
+            await communicate.save(str(out_mp3))
+            return
+        except Exception:
+            if attempt >= max_attempts:
+                raise
+            await asyncio.sleep(backoff_s * attempt)
 
 
 def _load_ambient_paths(ambient_dir: Path | None) -> list[Path]:
     if ambient_dir is None or not ambient_dir.exists():
         return []
     return sorted(ambient_dir.glob("*.wav"))
+
+
+def _is_cjk_char(ch: str) -> bool:
+    return (
+        "\u3400" <= ch <= "\u4dbf"
+        or "\u4e00" <= ch <= "\u9fff"
+        or "\uf900" <= ch <= "\ufaff"
+    )
+
+
+def _voices_for_phrase(phrase: str, voices: list[str]) -> list[str]:
+    """Select compatible TTS voices for `phrase` based on script (CJK vs non-CJK)."""
+    if not voices:
+        return []
+    has_cjk = any(_is_cjk_char(ch) for ch in phrase)
+    if has_cjk:
+        zh_voices = [v for v in voices if v.lower().startswith("zh-")]
+        return zh_voices or list(voices)
+    non_zh_voices = [v for v in voices if not v.lower().startswith("zh-")]
+    return non_zh_voices or list(voices)
 
 
 def generate_synthetic_dataset(
@@ -163,6 +197,21 @@ def generate_synthetic_dataset(
     wake_dir.mkdir(parents=True, exist_ok=True)
     hard_neg_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = out_dir / "manifest.jsonl"
+    manifest_records: dict[str, dict[str, Any]] = {}
+    if manifest_path.exists():
+        with manifest_path.open("r", encoding="utf-8") as existing_f:
+            for line in existing_f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    existing_rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(existing_rec, dict):
+                    wav_key = existing_rec.get("wav")
+                    if isinstance(wav_key, str):
+                        manifest_records[wav_key] = existing_rec
 
     counts = {"wake_synth": 0, "hard_neg_synth": 0}
     specs = (
@@ -170,15 +219,16 @@ def generate_synthetic_dataset(
         ("hard_neg_synth", hard_neg_dir, adv_phrases),
     )
 
-    with tempfile.TemporaryDirectory() as tmp_root, manifest_path.open("a", encoding="utf-8") as mf:
+    with tempfile.TemporaryDirectory() as tmp_root:
         tmp_dir = Path(tmp_root)
         for bucket, bucket_dir, phrases in specs:
             for p_idx, phrase in enumerate(phrases):
                 phrase = phrase.strip()
                 if not phrase:
                     continue
+                phrase_voices = _voices_for_phrase(phrase, voice_list)
                 for i in range(count_per_phrase):
-                    voice = voice_list[(p_idx + i) % len(voice_list)]
+                    voice = phrase_voices[(p_idx + i) % len(phrase_voices)]
                     rate_pct = int(rng.integers(-15, 20))
                     rate_str = f"{rate_pct:+d}%"
                     mp3_path = tmp_dir / f"{bucket}_{p_idx}_{i}.mp3"
@@ -202,8 +252,9 @@ def generate_synthetic_dataset(
                     sf.write(str(out_wav), stereo, SAMPLE_RATE, subtype="PCM_16")
                     counts[bucket] += 1
 
-                    record = {
-                        "wav": f"{bucket}/{out_name}",
+                    wav_rel = f"{bucket}/{out_name}"
+                    manifest_records[wav_rel] = {
+                        "wav": wav_rel,
                         "bucket": bucket,
                         "phrase": phrase,
                         "voice": voice,
@@ -214,7 +265,12 @@ def generate_synthetic_dataset(
                         "azimuth_deg": round(scenario.azimuth_deg, 1),
                         "rt60_s": round(scenario.rt60_s, 3),
                     }
-                    mf.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    tmp_manifest = manifest_path.with_suffix(".jsonl.tmp")
+    with tmp_manifest.open("w", encoding="utf-8") as mf:
+        for rec in manifest_records.values():
+            mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    tmp_manifest.replace(manifest_path)
 
     return counts
 
