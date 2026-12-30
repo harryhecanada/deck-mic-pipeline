@@ -12,7 +12,7 @@ NUM_CHANNELS: int = 5
 WINDOW_FRAMES: int = 98
 WINDOW_SAMPLES: int = (WINDOW_FRAMES - 1) * HOP_LENGTH + N_FFT  # 16032 (1.002 s)
 NORM_TARGET_RMS: float = 0.05
-NORM_FLOOR_RMS: float = 0.005
+NORM_FLOOR_RMS: float = 0.0025
 
 _N_BINS: int = N_FFT // 2 + 1
 _EPS: float = 1e-6

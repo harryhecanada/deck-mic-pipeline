@@ -25,8 +25,23 @@ from .features import (
     extract_dual_channel_features,
 )
 from .model import DualMicWakeNet, export_onnx
+from .synth_dataset import mix_with_ambient
 
 SYNTH_SOURCES = frozenset({"wake_synth", "hard_neg_synth", "hard_neg_mined"})
+
+
+def resample_stereo_speed(audio: np.ndarray, speed: float) -> np.ndarray:
+    """Time-resample stereo `(N, 2)` audio by `speed` (>1.0 = faster/shorter)."""
+    if audio.shape[0] < 2 or abs(speed - 1.0) < 1e-4:
+        return audio
+    n_in = audio.shape[0]
+    n_out = max(2, int(round(n_in / float(speed))))
+    idx = np.linspace(0.0, float(n_in - 1), num=n_out, dtype=np.float64)
+    idx_base = np.arange(n_in, dtype=np.float64)
+    out = np.empty((n_out, 2), dtype=np.float32)
+    out[:, 0] = np.interp(idx, idx_base, audio[:, 0])
+    out[:, 1] = np.interp(idx, idx_base, audio[:, 1])
+    return out
 
 
 def _load_labels_index(root: Path) -> dict[str, dict[str, Any]]:
@@ -54,9 +69,11 @@ def collect_items(
     hard_neg_weight: float = 2.5,
     include_synth: bool = True,
     hard_neg_mined_weight: float = 4.0,
+    exclude_names: set[str] | None = None,
 ) -> list[tuple[Path, int, float, str]]:
     """Collect training WAVs while skipping quarantined records from `labels.jsonl`."""
     labels_idx = _load_labels_index(root)
+    excluded = exclude_names or set()
     items: list[tuple[Path, int, float, str]] = []
     specs: list[tuple[str, int, float]] = [
         ("neg", 0, 1.0),
@@ -77,6 +94,8 @@ def collect_items(
         if not folder.exists():
             continue
         for wav in sorted(folder.glob("*.wav")):
+            if wav.name in excluded or f"{folder_name}/{wav.name}" in excluded:
+                continue
             rec = labels_idx.get(wav.name)
             if rec is not None and rec.get("quarantined") is True and folder_name in ("neg", "hard_neg", "wake"):
                 continue
@@ -147,6 +166,14 @@ class StereoWakeDataset(Dataset):
         normalize: bool = True,
         norm_target_rms: float = NORM_TARGET_RMS,
         norm_floor_rms: float = NORM_FLOOR_RMS,
+        ambient_audio: np.ndarray | None = None,
+        ambient_prob: float = 0.0,
+        ambient_snr_min: float = 15.0,
+        ambient_snr_max: float = 35.0,
+        ambient_synth_only: bool = False,
+        speed_prob: float = 0.0,
+        speed_min: float = 0.70,
+        speed_max: float = 1.35,
     ) -> None:
         self.window_frames = window_frames
         self.window_samples = (window_frames - 1) * HOP_LENGTH + N_FFT
@@ -161,6 +188,14 @@ class StereoWakeDataset(Dataset):
         self.normalize = bool(normalize)
         self.norm_target_rms = float(norm_target_rms)
         self.norm_floor_rms = float(norm_floor_rms)
+        self.ambient_audio = ambient_audio
+        self.ambient_prob = float(ambient_prob)
+        self.ambient_snr_min = float(ambient_snr_min)
+        self.ambient_snr_max = float(ambient_snr_max)
+        self.ambient_synth_only = bool(ambient_synth_only)
+        self.speed_prob = float(speed_prob)
+        self.speed_min = float(speed_min)
+        self.speed_max = float(speed_max)
 
     def __len__(self) -> int:
         return len(self.items)
@@ -244,11 +279,27 @@ class StereoWakeDataset(Dataset):
         elif audio.shape[1] > 2:
             audio = audio[:, :2]
 
-        # Crop/pad in time domain FIRST so RMS normalization matches streaming runtime windows.
+        # Speed jitter before crop/pad so time-stretched syllables stay centered cleanly.
         t_end = self.t_end_map.get(wav_path.name)
+        if self.augment and self.speed_prob > 0.0 and np.random.random() < self.speed_prob:
+            speed = float(np.random.uniform(self.speed_min, self.speed_max))
+            audio = resample_stereo_speed(audio, speed)
+            if t_end is not None:
+                t_end = t_end / speed
+
+        # Crop/pad in time domain FIRST so RMS normalization matches streaming runtime windows.
         audio = self._crop_or_pad_audio(audio, t_end=t_end)
 
         if self.augment:
+            if (
+                self.ambient_audio is not None
+                and self.ambient_prob > 0.0
+                and (not self.ambient_synth_only or source in SYNTH_SOURCES)
+                and np.random.random() < self.ambient_prob
+            ):
+                snr_db = float(np.random.uniform(self.ambient_snr_min, self.ambient_snr_max))
+                rng = np.random.default_rng(int(np.random.randint(0, 2**31 - 1)))
+                audio = mix_with_ambient(audio, self.ambient_audio, snr_db=snr_db, rng=rng)
             gain = float(np.random.uniform(self.gain_min, self.gain_max))
             noise_std = float(np.random.uniform(0.0, self.noise_max))
             audio = audio * gain
@@ -410,10 +461,30 @@ def train(
     normalize: bool = True,
     norm_target_rms: float = NORM_TARGET_RMS,
     norm_floor_rms: float = NORM_FLOOR_RMS,
+    ambient_wav: Path | None = None,
+    ambient_prob: float = 0.0,
+    ambient_snr_min: float = 15.0,
+    ambient_snr_max: float = 35.0,
+    ambient_synth_only: bool = False,
+    speed_prob: float = 0.0,
+    speed_min: float = 0.70,
+    speed_max: float = 1.35,
+    exclude_names: set[str] | None = None,
     save_ckpt: Path | None = None,
 ) -> None:
     torch.manual_seed(seed)
     np.random.seed(seed)
+
+    ambient_audio: np.ndarray | None = None
+    if ambient_wav is not None and ambient_wav.exists():
+        amb, amb_sr = sf.read(ambient_wav, dtype="float32", always_2d=True)
+        if amb_sr != SAMPLE_RATE:
+            raise ValueError(f"{ambient_wav}: expected {SAMPLE_RATE} Hz, got {amb_sr} Hz")
+        if amb.shape[1] == 1:
+            amb = np.repeat(amb, 2, axis=1)
+        elif amb.shape[1] > 2:
+            amb = amb[:, :2]
+        ambient_audio = amb - np.mean(amb, axis=0, keepdims=True, dtype=np.float64).astype(np.float32)
 
     labels_idx = _load_labels_index(data_dir)
     all_items = collect_items(
@@ -421,6 +492,7 @@ def train(
         hard_neg_weight=hard_neg_weight,
         include_synth=include_synth,
         hard_neg_mined_weight=hard_neg_mined_weight,
+        exclude_names=exclude_names,
     )
     if not all_items:
         raise RuntimeError(f"no WAV files found under {data_dir}/wake, {data_dir}/hard_neg, or {data_dir}/neg")
@@ -463,7 +535,9 @@ def train(
         f"wake_weight={eff_wake_weight:.2f} hard_neg_weight={hard_neg_weight:.2f} "
         f"hard_neg_mined_weight={hard_neg_mined_weight:.2f} loss={loss_name} "
         f"fp_penalty={fp_penalty:.2f} bf16={use_bf16} augment={augment} "
-        f"gain=[{gain_min:.2f},{gain_max:.2f}] norm={normalize}(target={norm_target_rms},floor={norm_floor_rms})"
+        f"gain=[{gain_min:.2f},{gain_max:.2f}] norm={normalize}(target={norm_target_rms},floor={norm_floor_rms}) "
+        f"amb={ambient_prob:.2f}({ambient_snr_min:.0f}-{ambient_snr_max:.0f}dB,synth_only={ambient_synth_only}) "
+        f"speed={speed_prob:.2f}[{speed_min:.2f},{speed_max:.2f}]"
     )
 
     train_dataset = StereoWakeDataset(
@@ -476,6 +550,14 @@ def train(
         normalize=normalize,
         norm_target_rms=norm_target_rms,
         norm_floor_rms=norm_floor_rms,
+        ambient_audio=ambient_audio,
+        ambient_prob=ambient_prob,
+        ambient_snr_min=ambient_snr_min,
+        ambient_snr_max=ambient_snr_max,
+        ambient_synth_only=ambient_synth_only,
+        speed_prob=speed_prob,
+        speed_min=speed_min,
+        speed_max=speed_max,
     )
     val_dataset = (
         StereoWakeDataset(
@@ -578,11 +660,27 @@ def main() -> None:
     parser.add_argument("--no-normalize", action="store_true", help="Disable silence-safe RMS normalization")
     parser.add_argument("--norm-target-rms", type=float, default=NORM_TARGET_RMS)
     parser.add_argument("--norm-floor-rms", type=float, default=NORM_FLOOR_RMS)
+    parser.add_argument("--ambient-wav", type=Path, default=None, help="Stereo 16kHz ambient room noise WAV for SNR mixing")
+    parser.add_argument("--ambient-prob", type=float, default=0.0, help="Probability of mixing ambient room noise")
+    parser.add_argument("--ambient-snr-min", type=float, default=15.0)
+    parser.add_argument("--ambient-snr-max", type=float, default=35.0)
+    parser.add_argument("--ambient-synth-only", action="store_true", help="Mix ambient noise only into synth/mined sources")
+    parser.add_argument("--speed-prob", type=float, default=0.0, help="Probability of time-resampling speed jitter")
+    parser.add_argument("--speed-min", type=float, default=0.70)
+    parser.add_argument("--speed-max", type=float, default=1.35)
+    parser.add_argument("--exclude-list", type=Path, default=None, help="Text file of wav basenames or folder/name to exclude")
     parser.add_argument("--save-ckpt", type=Path, default=None, help="Optional path to save best PyTorch state_dict")
     parser.add_argument("--val-split", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     wake_w = None if args.wake_weight.strip().lower() == "auto" else float(args.wake_weight)
+    exclude_names: set[str] | None = None
+    if args.exclude_list is not None and args.exclude_list.exists():
+        exclude_names = {
+            line.strip()
+            for line in args.exclude_list.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
     train(
         args.data_dir,
         args.out,
@@ -607,6 +705,15 @@ def main() -> None:
         normalize=not args.no_normalize,
         norm_target_rms=args.norm_target_rms,
         norm_floor_rms=args.norm_floor_rms,
+        ambient_wav=args.ambient_wav,
+        ambient_prob=args.ambient_prob,
+        ambient_snr_min=args.ambient_snr_min,
+        ambient_snr_max=args.ambient_snr_max,
+        ambient_synth_only=args.ambient_synth_only,
+        speed_prob=args.speed_prob,
+        speed_min=args.speed_min,
+        speed_max=args.speed_max,
+        exclude_names=exclude_names,
         save_ckpt=args.save_ckpt,
     )
 

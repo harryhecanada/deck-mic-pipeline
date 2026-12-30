@@ -36,7 +36,7 @@ WINDOW_FRAMES: int = 98
 WINDOW_SAMPLES: int = (WINDOW_FRAMES - 1) * HOP_LENGTH + N_FFT  # 16032 (1.002 s)
 DEFAULT_HOP_FRAMES: int = 8  # 1280 samples = 80 ms
 NORM_TARGET_RMS: float = 0.05
-NORM_FLOOR_RMS: float = 0.005
+NORM_FLOOR_RMS: float = 0.0025
 
 DEFAULT_SOURCE = "alsa_input.pci-0000_04_00.5-platform-acp5x_mach.0.HiFi__Mic__source"
 DEFAULT_MODEL = Path.home() / ".local/share/deck-assistant/models/wake_dualmic.onnx"

@@ -303,7 +303,12 @@ class TestNumpyHelpers(unittest.TestCase):
         silence = rng.normal(0.0, 0.0005, size=(WINDOW_SAMPLES, 2)).astype(np.float32)
         norm_sil = normalize_stereo_rms(silence, target_rms=NORM_TARGET_RMS, floor_rms=NORM_FLOOR_RMS)
         sil_rms = float(np.sqrt(np.mean(norm_sil**2)))
-        self.assertLess(sil_rms, NORM_TARGET_RMS * 0.2)
+        self.assertLess(sil_rms, NORM_TARGET_RMS * 0.25)
+
+        # Quiet range-level speech (~0.0038 RMS, above floor_rms=0.0025) must normalize to target_rms.
+        quiet = stereo * (0.0038 / float(np.sqrt(np.mean(stereo**2))))
+        f_quiet = extract_dual_channel_features(quiet)
+        np.testing.assert_allclose(f_1x, f_quiet, atol=1e-4)
 
     def test_dc_offset_invariance(self) -> None:
         import importlib.machinery
@@ -465,6 +470,41 @@ class TestTrainUpgrades(unittest.TestCase):
         self.assertGreater(float(losses[0].item()), float(losses[1].item()))
         losses.mean().backward()
         self.assertIsNotNone(logits.grad)
+
+    def test_resample_stereo_speed_and_dataset_aug(self) -> None:
+        import soundfile as sf
+        from deck_wake_train.features import SAMPLE_RATE, WINDOW_SAMPLES
+        from deck_wake_train.train import StereoWakeDataset, resample_stereo_speed
+
+        rng = np.random.default_rng(11)
+        audio = rng.normal(0.0, 0.02, size=(SAMPLE_RATE, 2)).astype(np.float32)
+        faster = resample_stereo_speed(audio, 1.25)
+        slower = resample_stereo_speed(audio, 0.80)
+        self.assertEqual(faster.shape, (int(round(SAMPLE_RATE / 1.25)), 2))
+        self.assertEqual(slower.shape, (int(round(SAMPLE_RATE / 0.80)), 2))
+        self.assertEqual(faster.dtype, np.float32)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "utt_1000_0001.wav"
+            sf.write(str(wav), audio, SAMPLE_RATE, subtype="PCM_16")
+            amb = rng.normal(0.0, 0.001, size=(SAMPLE_RATE * 2, 2)).astype(np.float32)
+            ds = StereoWakeDataset(
+                [(wav, 1, 1.0, "wake_synth")],
+                window_frames=98,
+                augment=True,
+                ambient_audio=amb,
+                ambient_prob=1.0,
+                ambient_snr_min=15.0,
+                ambient_snr_max=25.0,
+                speed_prob=1.0,
+                speed_min=0.75,
+                speed_max=1.30,
+            )
+            x, y, w, src = ds[0]
+            self.assertEqual(tuple(x.shape), (5, 40, 98))
+            self.assertEqual((y, w, src), (1, 1.0, "wake_synth"))
+            self.assertTrue(torch.isfinite(x).all())
+
 
 
 if __name__ == "__main__":
