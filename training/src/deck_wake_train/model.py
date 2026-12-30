@@ -61,16 +61,22 @@ def export_onnx(
     out_path: Path,
     window_frames: int = 98,
     opset_version: int = 18,
+    single_file: bool = True,
 ) -> None:
     model.eval()
     dummy = torch.zeros(1, NUM_CHANNELS, N_MELS, window_frames, dtype=torch.float32)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.onnx.export(
-        model,
-        dummy,
-        str(out_path),
-        input_names=["features"],
-        output_names=["logits"],
-        dynamic_axes={"features": {0: "batch", 3: "frames"}, "logits": {0: "batch"}},
-        opset_version=opset_version,
-    )
+    kwargs: dict = {
+        "input_names": ["features"],
+        "output_names": ["logits"],
+        "dynamic_axes": {"features": {0: "batch", 3: "frames"}, "logits": {0: "batch"}},
+        "opset_version": opset_version,
+    }
+    if single_file:
+        # Use legacy exporter when available so weights stay embedded in a single .onnx file.
+        kwargs["dynamo"] = False
+    try:
+        torch.onnx.export(model, dummy, str(out_path), **kwargs)
+    except TypeError:
+        kwargs.pop("dynamo", None)
+        torch.onnx.export(model, dummy, str(out_path), **kwargs)

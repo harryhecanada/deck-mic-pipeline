@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""Standalone streaming dual-mic wake-word detector using ONNX Runtime.
+
+Reads raw stereo 16 kHz s16le PCM from PipeWire (`pw-record`), applies exact
+silence-safe RMS-normalized dual-channel feature extraction matching
+`deck_wake_train.features`, and runs sliding-window ONNX inference with
+patience and cooldown.
+
+Emits flushed lines to stdout on trigger:
+    WAKE prob=0.912 rms=0.0234 ts=1798645000.123
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+import wave
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+SAMPLE_RATE: int = 16_000
+N_FFT: int = 512
+HOP_LENGTH: int = 160
+N_MELS: int = 40
+F_MIN: float = 80.0
+F_MAX: float = 7600.0
+NUM_CHANNELS: int = 5
+WINDOW_FRAMES: int = 98
+WINDOW_SAMPLES: int = (WINDOW_FRAMES - 1) * HOP_LENGTH + N_FFT  # 16032 (1.002 s)
+DEFAULT_HOP_FRAMES: int = 8  # 1280 samples = 80 ms
+NORM_TARGET_RMS: float = 0.05
+NORM_FLOOR_RMS: float = 0.005
+
+DEFAULT_SOURCE = "alsa_input.pci-0000_04_00.5-platform-acp5x_mach.0.HiFi__Mic__source"
+DEFAULT_MODEL = Path.home() / ".local/share/deck-assistant/models/wake_dualmic.onnx"
+
+_EPS: float = 1e-6
+
+
+def _hz_to_mel(hz: float) -> float:
+    return 2595.0 * float(np.log10(1.0 + hz / 700.0))
+
+
+def _mel_to_hz(mel: float) -> float:
+    return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+
+def build_mel_filterbank(
+    sample_rate: int = SAMPLE_RATE,
+    n_fft: int = N_FFT,
+    n_mels: int = N_MELS,
+    f_min: float = F_MIN,
+    f_max: float = F_MAX,
+) -> np.ndarray:
+    n_bins = n_fft // 2 + 1
+    mel_min = _hz_to_mel(f_min)
+    mel_max = _hz_to_mel(f_max)
+    mel_points = [
+        _mel_to_hz(mel_min + (i / (n_mels + 1)) * (mel_max - mel_min))
+        for i in range(n_mels + 2)
+    ]
+
+    bin_hz = sample_rate / float(n_fft)
+    freqs = np.arange(n_bins, dtype=np.float32) * bin_hz
+    filters = np.zeros((n_mels, n_bins), dtype=np.float32)
+
+    for m in range(n_mels):
+        f_left, f_center, f_right = mel_points[m], mel_points[m + 1], mel_points[m + 2]
+        if f_center > f_left:
+            rise = (freqs >= f_left) & (freqs <= f_center)
+            filters[m, rise] = (freqs[rise] - f_left) / (f_center - f_left)
+        if f_right > f_center:
+            fall = (freqs > f_center) & (freqs <= f_right)
+            filters[m, fall] = (f_right - freqs[fall]) / (f_right - f_center)
+
+    return filters
+
+
+_WINDOW = (0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(N_FFT, dtype=np.float32) / N_FFT))).astype(
+    np.float32
+)
+_MEL_FILTERS_T = np.ascontiguousarray(build_mel_filterbank().T, dtype=np.float32)
+
+
+def normalize_stereo_rms(
+    stereo_16k: np.ndarray,
+    target_rms: float = NORM_TARGET_RMS,
+    floor_rms: float = NORM_FLOOR_RMS,
+) -> np.ndarray:
+    """Silence-safe RMS normalization preserving ILD and IPD."""
+    arr = np.asarray(stereo_16k, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    rms = float(np.sqrt(np.mean(arr * arr)))
+    scale = float(target_rms) / max(rms, float(floor_rms))
+    return arr * np.float32(scale)
+
+
+def extract_dual_channel_features(
+    stereo_16k: np.ndarray,
+    normalize: bool = True,
+    target_rms: float = NORM_TARGET_RMS,
+    floor_rms: float = NORM_FLOOR_RMS,
+) -> np.ndarray:
+    """Extract `[5, N_MELS, T]` features matching `deck_wake_train.features` exactly."""
+    if stereo_16k.ndim != 2 or stereo_16k.shape[1] != 2:
+        raise ValueError(f"expected stereo shape (N, 2), got {stereo_16k.shape}")
+
+    n_samples = stereo_16k.shape[0]
+    if n_samples < N_FFT:
+        return np.zeros((NUM_CHANNELS, N_MELS, 0), dtype=np.float32)
+
+    audio = np.asarray(stereo_16k, dtype=np.float32)
+    if normalize:
+        audio = normalize_stereo_rms(audio, target_rms=target_rms, floor_rms=floor_rms)
+
+    n_frames = (n_samples - N_FFT) // HOP_LENGTH + 1
+    frames_l = np.lib.stride_tricks.sliding_window_view(audio[:, 0], N_FFT)[::HOP_LENGTH][:n_frames]
+    frames_r = np.lib.stride_tricks.sliding_window_view(audio[:, 1], N_FFT)[::HOP_LENGTH][:n_frames]
+
+    seg_l = frames_l * _WINDOW
+    seg_r = frames_r * _WINDOW
+
+    xl = np.fft.rfft(seg_l, n=N_FFT, axis=1)
+    xr = np.fft.rfft(seg_r, n=N_FFT, axis=1)
+
+    pow_l = (xl.real**2 + xl.imag**2).astype(np.float32) @ _MEL_FILTERS_T
+    pow_r = (xr.real**2 + xr.imag**2).astype(np.float32) @ _MEL_FILTERS_T
+    cross = xl * np.conj(xr)
+    cross_re = cross.real.astype(np.float32) @ _MEL_FILTERS_T
+    cross_im = cross.imag.astype(np.float32) @ _MEL_FILTERS_T
+
+    log_l = np.log(pow_l + _EPS)
+    log_r = np.log(pow_r + _EPS)
+    ild = log_l - log_r
+    cross_mag = np.sqrt(cross_re**2 + cross_im**2) + _EPS
+
+    out = np.empty((NUM_CHANNELS, N_MELS, n_frames), dtype=np.float32)
+    out[0] = log_l.T
+    out[1] = log_r.T
+    out[2] = ild.T
+    out[3] = (cross_re / cross_mag).T
+    out[4] = (cross_im / cross_mag).T
+    return out
+
+
+def softmax_wake_prob(logits: Any) -> float:
+    l0 = float(logits[0])
+    l1 = float(logits[1])
+    m = max(l0, l1)
+    e0 = math.exp(l0 - m)
+    e1 = math.exp(l1 - m)
+    return e1 / (e0 + e1)
+
+
+class TriggerState:
+    def __init__(self, threshold: float, patience: int, cooldown_steps: int) -> None:
+        self.threshold = float(threshold)
+        self.patience = max(1, int(patience))
+        self.cooldown_steps = max(0, int(cooldown_steps))
+        self.consec = 0
+        self.cooldown = 0
+
+    def step(self, prob: float) -> bool:
+        if self.cooldown > 0:
+            self.cooldown -= 1
+            self.consec = 0
+            return False
+        if prob >= self.threshold:
+            self.consec += 1
+            if self.consec >= self.patience:
+                self.consec = 0
+                self.cooldown = self.cooldown_steps
+                return True
+        else:
+            self.consec = 0
+        return False
+
+
+def create_ort_session(model_path: Path, threads: int = 1) -> tuple[Any, str]:
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = max(1, int(threads))
+    opts.inter_op_num_threads = 1
+    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    session = ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
+    return session, session.get_inputs()[0].name
+
+
+def load_wav_stereo_16k(path: Path) -> np.ndarray:
+    with wave.open(str(path), "rb") as wf:
+        sr = wf.getframerate()
+        nch = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        nframes = wf.getnframes()
+        if sr != SAMPLE_RATE:
+            raise ValueError(f"{path}: expected {SAMPLE_RATE} Hz, got {sr} Hz")
+        raw = wf.readframes(nframes)
+    if sampwidth == 2:
+        data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sampwidth == 4:
+        data = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"{path}: unsupported sample width {sampwidth} bytes")
+    data = data.reshape(-1, nch)
+    if nch == 1:
+        data = np.repeat(data, 2, axis=1)
+    elif nch > 2:
+        data = data[:, :2]
+    return data
+
+
+def run_test_wav(args: argparse.Namespace) -> int:
+    session, input_name = create_ort_session(args.model, threads=args.threads)
+    audio = load_wav_stereo_16k(args.test_wav)
+    if args.gain != 1.0:
+        audio = audio * np.float32(args.gain)
+
+    hop_samples = args.hop_frames * HOP_LENGTH
+    hop_ms = (hop_samples / float(SAMPLE_RATE)) * 1000.0
+    cooldown_steps = int(math.ceil(args.cooldown_ms / hop_ms)) if hop_ms > 0 else 0
+    state = TriggerState(args.threshold, args.patience, cooldown_steps)
+
+    n = audio.shape[0]
+    windows: list[tuple[float, np.ndarray]] = []
+    if n < WINDOW_SAMPLES:
+        pad = np.zeros((WINDOW_SAMPLES - n, 2), dtype=np.float32)
+        windows.append((0.0, np.concatenate([audio, pad], axis=0)))
+    else:
+        for start in range(0, n - WINDOW_SAMPLES + 1, hop_samples):
+            windows.append(((start + WINDOW_SAMPLES) / float(SAMPLE_RATE), audio[start : start + WINDOW_SAMPLES]))
+
+    probs: list[float] = []
+    hits: list[dict[str, float]] = []
+    for t_s, win in windows:
+        rms = float(np.sqrt(np.mean(win * win)))
+        if rms < args.min_rms:
+            prob = 0.0
+        else:
+            feats = extract_dual_channel_features(
+                win,
+                normalize=not args.no_normalize,
+                target_rms=args.norm_target_rms,
+                floor_rms=args.norm_floor_rms,
+            )
+            logits = session.run(None, {input_name: feats[None, ...].astype(np.float32)})[0][0]
+            prob = softmax_wake_prob(logits)
+        probs.append(round(prob, 4))
+        if state.step(prob):
+            hits.append({"t_s": round(t_s, 3), "prob": round(prob, 4), "rms": round(rms, 5)})
+
+    payload: dict[str, Any] = {
+        "wav": str(args.test_wav),
+        "gain": args.gain,
+        "duration_s": round(n / float(SAMPLE_RATE), 3),
+        "rms": round(float(np.sqrt(np.mean(audio * audio))) if audio.size else 0.0, 5),
+        "threshold": args.threshold,
+        "patience": args.patience,
+        "cooldown_ms": args.cooldown_ms,
+        "min_rms": args.min_rms,
+        "num_windows": len(windows),
+        "max_prob": max(probs) if probs else 0.0,
+        "triggers": len(hits),
+        "hits": hits,
+    }
+    if args.show_probs:
+        payload["probs"] = probs
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def run_live(args: argparse.Namespace) -> int:
+    session, input_name = create_ort_session(args.model, threads=args.threads)
+    hop_samples = args.hop_frames * HOP_LENGTH
+    hop_bytes = hop_samples * 2 * 2  # stereo s16le
+    hop_ms = (hop_samples / float(SAMPLE_RATE)) * 1000.0
+    cooldown_steps = int(math.ceil(args.cooldown_ms / hop_ms)) if hop_ms > 0 else 0
+    state = TriggerState(args.threshold, args.patience, cooldown_steps)
+
+    stop_requested = False
+    active_proc: list[subprocess.Popen[bytes] | None] = [None]
+
+    def _handle_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        p = active_proc[0]
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    ring = np.zeros((WINDOW_SAMPLES, 2), dtype=np.float32)
+    filled = 0
+    backoff = 0.5
+
+    print(
+        f"[deck-wake-dualmic] ready model={args.model} source={args.source} "
+        f"thr={args.threshold:.2f} patience={args.patience} cooldown_ms={args.cooldown_ms:.0f} "
+        f"hop_ms={hop_ms:.0f} min_rms={args.min_rms:.4f}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    while not stop_requested:
+        cmd = [
+            "pw-record",
+            "--target",
+            args.source,
+            "--raw",
+            "--format",
+            "s16",
+            "--rate",
+            str(SAMPLE_RATE),
+            "--channels",
+            "2",
+            "-",
+        ]
+        print(f"[deck-wake-dualmic] capture: {' '.join(cmd)}", file=sys.stderr, flush=True)
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            print(f"[deck-wake-dualmic] failed to spawn pw-record: {exc}", file=sys.stderr, flush=True)
+            time.sleep(min(5.0, backoff))
+            backoff = min(5.0, backoff * 2.0)
+            continue
+
+        active_proc[0] = proc
+        filled = 0
+        state.consec = 0
+        state.cooldown = 0
+        try:
+            assert proc.stdout is not None
+            while not stop_requested:
+                buf = bytearray()
+                while len(buf) < hop_bytes and not stop_requested:
+                    part = proc.stdout.read(hop_bytes - len(buf))
+                    if not part:
+                        buf.clear()
+                        break
+                    buf.extend(part)
+                if len(buf) < hop_bytes:
+                    if not stop_requested:
+                        print("[deck-wake-dualmic] pw-record stream ended; reconnecting", file=sys.stderr, flush=True)
+                    break
+
+                backoff = 0.5
+                chunk = (np.frombuffer(bytes(buf), dtype=np.int16).astype(np.float32) / 32768.0).reshape(
+                    hop_samples, 2
+                )
+                ring[:-hop_samples] = ring[hop_samples:]
+                ring[-hop_samples:] = chunk
+                if filled < WINDOW_SAMPLES:
+                    filled = min(WINDOW_SAMPLES, filled + hop_samples)
+                    continue
+
+                rms = float(np.sqrt(np.mean(ring * ring)))
+                if rms < args.min_rms:
+                    prob = 0.0
+                else:
+                    feats = extract_dual_channel_features(
+                        ring,
+                        normalize=not args.no_normalize,
+                        target_rms=args.norm_target_rms,
+                        floor_rms=args.norm_floor_rms,
+                    )
+                    logits = session.run(None, {input_name: feats[None, ...].astype(np.float32)})[0][0]
+                    prob = softmax_wake_prob(logits)
+
+                if args.log_scores and prob >= args.log_scores_min:
+                    print(
+                        f"[deck-wake-dualmic] score prob={prob:.4f} rms={rms:.5f} consec={state.consec}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+                if state.step(prob):
+                    print(
+                        f"WAKE prob={prob:.4f} rms={rms:.5f} ts={time.time():.3f}",
+                        flush=True,
+                    )
+        finally:
+            active_proc[0] = None
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    proc.kill()
+
+        if not stop_requested:
+            time.sleep(min(5.0, backoff))
+            backoff = min(5.0, backoff * 2.0)
+
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Dual-mic ONNX streaming wake-word detector")
+    p.add_argument(
+        "--model",
+        type=Path,
+        default=Path(os.environ.get("DECK_WAKE_MODEL", str(DEFAULT_MODEL))),
+    )
+    p.add_argument(
+        "--source",
+        type=str,
+        default=os.environ.get("DECK_WAKE_SOURCE", DEFAULT_SOURCE),
+    )
+    p.add_argument(
+        "--threshold",
+        type=float,
+        default=float(os.environ.get("DECK_WAKE_THRESHOLD", "0.70")),
+    )
+    p.add_argument(
+        "--patience",
+        type=int,
+        default=int(os.environ.get("DECK_WAKE_PATIENCE", "2")),
+    )
+    p.add_argument(
+        "--cooldown-ms",
+        type=float,
+        default=float(os.environ.get("DECK_WAKE_COOLDOWN_MS", "1500")),
+    )
+    p.add_argument(
+        "--hop-frames",
+        type=int,
+        default=int(os.environ.get("DECK_WAKE_HOP_FRAMES", str(DEFAULT_HOP_FRAMES))),
+    )
+    p.add_argument(
+        "--min-rms",
+        type=float,
+        default=float(os.environ.get("DECK_WAKE_MIN_RMS", "0.002")),
+    )
+    p.add_argument("--threads", type=int, default=int(os.environ.get("DECK_WAKE_THREADS", "1")))
+    p.add_argument("--no-normalize", action="store_true")
+    p.add_argument("--norm-target-rms", type=float, default=NORM_TARGET_RMS)
+    p.add_argument("--norm-floor-rms", type=float, default=NORM_FLOOR_RMS)
+    p.add_argument("--log-scores", action="store_true")
+    p.add_argument("--log-scores-min", type=float, default=0.20)
+    p.add_argument("--test-wav", type=Path, default=None)
+    p.add_argument("--gain", type=float, default=1.0)
+    p.add_argument("--show-probs", action="store_true")
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    if not args.model.exists():
+        print(f"[deck-wake-dualmic] model not found: {args.model}", file=sys.stderr, flush=True)
+        return 2
+    if args.test_wav is not None:
+        return run_test_wav(args)
+    return run_live(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

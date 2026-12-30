@@ -15,7 +15,15 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from .classify import extract_timestamp_ms, load_sidecar
-from .features import HOP_LENGTH, SAMPLE_RATE, extract_dual_channel_features
+from .features import (
+    HOP_LENGTH,
+    N_FFT,
+    NORM_FLOOR_RMS,
+    NORM_TARGET_RMS,
+    SAMPLE_RATE,
+    WINDOW_FRAMES,
+    extract_dual_channel_features,
+)
 from .model import DualMicWakeNet, export_onnx
 
 SYNTH_SOURCES = frozenset({"wake_synth", "hard_neg_synth", "hard_neg_mined"})
@@ -70,7 +78,7 @@ def collect_items(
             continue
         for wav in sorted(folder.glob("*.wav")):
             rec = labels_idx.get(wav.name)
-            if rec is not None and rec.get("quarantined") is True and folder_name in ("neg", "hard_neg"):
+            if rec is not None and rec.get("quarantined") is True and folder_name in ("neg", "hard_neg", "wake"):
                 continue
             items.append((wav, label_idx, weight, folder_name))
     return items
@@ -128,21 +136,69 @@ class StereoWakeDataset(Dataset):
     def __init__(
         self,
         items: list[tuple[Path, int, float, str]],
-        window_frames: int = 98,
+        window_frames: int = WINDOW_FRAMES,
         augment: bool = False,
         t_end_map: dict[str, float] | None = None,
         jitter_ms: float = 150.0,
         spec_augment: bool = True,
+        gain_min: float = 0.2,
+        gain_max: float = 2.0,
+        noise_max: float = 0.002,
+        normalize: bool = True,
+        norm_target_rms: float = NORM_TARGET_RMS,
+        norm_floor_rms: float = NORM_FLOOR_RMS,
     ) -> None:
         self.window_frames = window_frames
+        self.window_samples = (window_frames - 1) * HOP_LENGTH + N_FFT
         self.items = items
         self.augment = augment
         self.t_end_map = t_end_map or {}
         self.jitter_ms = float(jitter_ms)
         self.spec_augment = spec_augment
+        self.gain_min = float(gain_min)
+        self.gain_max = float(gain_max)
+        self.noise_max = float(noise_max)
+        self.normalize = bool(normalize)
+        self.norm_target_rms = float(norm_target_rms)
+        self.norm_floor_rms = float(norm_floor_rms)
 
     def __len__(self) -> int:
         return len(self.items)
+
+    def _crop_or_pad_audio(self, audio: np.ndarray, t_end: float | None) -> np.ndarray:
+        n = audio.shape[0]
+        win = self.window_samples
+        if n < win:
+            missing = win - n
+            if self.augment and missing > 0:
+                left_pad = int(np.random.randint(0, missing + 1))
+                right_pad = missing - left_pad
+                return np.concatenate(
+                    [
+                        np.zeros((left_pad, 2), dtype=np.float32),
+                        audio,
+                        np.zeros((right_pad, 2), dtype=np.float32),
+                    ],
+                    axis=0,
+                )
+            pad = np.zeros((missing, 2), dtype=np.float32)
+            return np.concatenate([audio, pad], axis=0)
+
+        if n == win:
+            return audio
+
+        if t_end is not None:
+            end_sample = int(round(t_end * SAMPLE_RATE))
+            if self.augment and self.jitter_ms > 0.0:
+                jitter_samples = int(round(self.jitter_ms / 1000.0 * SAMPLE_RATE))
+                end_sample += int(np.random.randint(-jitter_samples, jitter_samples + 1))
+            trailing_margin = min(1600, win // 6)
+            start = end_sample - (win - trailing_margin)
+            start = max(0, min(n - win, start))
+            return audio[start : start + win]
+
+        start = int(np.random.randint(0, n - win + 1)) if self.augment else 0
+        return audio[start : start + win]
 
     def _crop_or_pad(self, feats: np.ndarray, t_end: float | None) -> np.ndarray:
         t = feats.shape[2]
@@ -188,16 +244,23 @@ class StereoWakeDataset(Dataset):
         elif audio.shape[1] > 2:
             audio = audio[:, :2]
 
+        # Crop/pad in time domain FIRST so RMS normalization matches streaming runtime windows.
+        t_end = self.t_end_map.get(wav_path.name)
+        audio = self._crop_or_pad_audio(audio, t_end=t_end)
+
         if self.augment:
-            gain = float(np.random.uniform(0.7, 1.3))
-            noise_std = float(np.random.uniform(0.0, 0.002))
+            gain = float(np.random.uniform(self.gain_min, self.gain_max))
+            noise_std = float(np.random.uniform(0.0, self.noise_max))
             audio = audio * gain
             if noise_std > 0.0:
                 audio = audio + np.random.normal(0.0, noise_std, size=audio.shape).astype(np.float32)
 
-        feats = extract_dual_channel_features(audio)
-        t_end = self.t_end_map.get(wav_path.name)
-        feats = self._crop_or_pad(feats, t_end=t_end)
+        feats = extract_dual_channel_features(
+            audio,
+            normalize=self.normalize,
+            target_rms=self.norm_target_rms,
+            floor_rms=self.norm_floor_rms,
+        )
         if self.augment and self.spec_augment:
             feats = apply_spec_augment(feats)
 
@@ -341,6 +404,13 @@ def train(
     fp_penalty: float = 5.0,
     focal_gamma: float = 2.0,
     bf16: bool = False,
+    gain_min: float = 0.2,
+    gain_max: float = 2.0,
+    noise_max: float = 0.002,
+    normalize: bool = True,
+    norm_target_rms: float = NORM_TARGET_RMS,
+    norm_floor_rms: float = NORM_FLOOR_RMS,
+    save_ckpt: Path | None = None,
 ) -> None:
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -392,11 +462,33 @@ def train(
         f"split({split_mode}): train={train_counts} val={val_counts} "
         f"wake_weight={eff_wake_weight:.2f} hard_neg_weight={hard_neg_weight:.2f} "
         f"hard_neg_mined_weight={hard_neg_mined_weight:.2f} loss={loss_name} "
-        f"fp_penalty={fp_penalty:.2f} bf16={use_bf16} augment={augment}"
+        f"fp_penalty={fp_penalty:.2f} bf16={use_bf16} augment={augment} "
+        f"gain=[{gain_min:.2f},{gain_max:.2f}] norm={normalize}(target={norm_target_rms},floor={norm_floor_rms})"
     )
 
-    train_dataset = StereoWakeDataset(train_items, augment=augment, t_end_map=t_end_map)
-    val_dataset = StereoWakeDataset(val_items, augment=False, t_end_map=t_end_map) if val_items else None
+    train_dataset = StereoWakeDataset(
+        train_items,
+        augment=augment,
+        t_end_map=t_end_map,
+        gain_min=gain_min,
+        gain_max=gain_max,
+        noise_max=noise_max,
+        normalize=normalize,
+        norm_target_rms=norm_target_rms,
+        norm_floor_rms=norm_floor_rms,
+    )
+    val_dataset = (
+        StereoWakeDataset(
+            val_items,
+            augment=False,
+            t_end_map=t_end_map,
+            normalize=normalize,
+            norm_target_rms=norm_target_rms,
+            norm_floor_rms=norm_floor_rms,
+        )
+        if val_items
+        else None
+    )
 
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False) if val_dataset else None
@@ -448,6 +540,10 @@ def train(
             print(f"epoch {epoch:02d}/{epochs}: loss={train_loss:.4f} acc={train_acc:.3f}")
 
     model.load_state_dict(best_state)
+    if save_ckpt is not None:
+        save_ckpt.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(best_state, str(save_ckpt))
+        print(f"saved checkpoint to {save_ckpt}")
     export_onnx(model.cpu(), out_onnx)
     print(f"exported ONNX model to {out_onnx}")
 
@@ -476,6 +572,13 @@ def main() -> None:
     parser.add_argument("--focal-gamma", type=float, default=2.0)
     parser.add_argument("--bf16", action="store_true", help="Enable CUDA bfloat16 autocast when available")
     parser.add_argument("--no-augment", action="store_true", help="Disable train-time gain/noise/shift/SpecAugment")
+    parser.add_argument("--gain-min", type=float, default=0.2)
+    parser.add_argument("--gain-max", type=float, default=2.0)
+    parser.add_argument("--noise-max", type=float, default=0.002)
+    parser.add_argument("--no-normalize", action="store_true", help="Disable silence-safe RMS normalization")
+    parser.add_argument("--norm-target-rms", type=float, default=NORM_TARGET_RMS)
+    parser.add_argument("--norm-floor-rms", type=float, default=NORM_FLOOR_RMS)
+    parser.add_argument("--save-ckpt", type=Path, default=None, help="Optional path to save best PyTorch state_dict")
     parser.add_argument("--val-split", type=float, default=0.15)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -498,6 +601,13 @@ def main() -> None:
         fp_penalty=args.fp_penalty,
         focal_gamma=args.focal_gamma,
         bf16=args.bf16,
+        gain_min=args.gain_min,
+        gain_max=args.gain_max,
+        noise_max=args.noise_max,
+        normalize=not args.no_normalize,
+        norm_target_rms=args.norm_target_rms,
+        norm_floor_rms=args.norm_floor_rms,
+        save_ckpt=args.save_ckpt,
     )
 
 

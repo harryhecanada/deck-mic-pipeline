@@ -197,12 +197,29 @@ def run_streaming_eval(
     cooldown_ms: float = 1500.0,
     window_frames: int = DEFAULT_WINDOW_FRAMES,
     hop_frames: int = DEFAULT_HOP_FRAMES,
-) -> list[dict[str, Any]]:
+    gain: float = 1.0,
+    normalize: bool = True,
+    norm_target_rms: float | None = None,
+    norm_floor_rms: float | None = None,
+    return_streams: bool = False,
+) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     import numpy as np
     import onnxruntime as ort  # type: ignore
     import soundfile as sf  # type: ignore
 
-    from .features import SAMPLE_RATE, extract_dual_channel_features
+    from .features import (
+        HOP_LENGTH,
+        N_FFT,
+        NORM_FLOOR_RMS,
+        NORM_TARGET_RMS,
+        SAMPLE_RATE,
+        extract_dual_channel_features,
+    )
+
+    target_rms = NORM_TARGET_RMS if norm_target_rms is None else float(norm_target_rms)
+    floor_rms = NORM_FLOOR_RMS if norm_floor_rms is None else float(norm_floor_rms)
+    window_samples = (window_frames - 1) * HOP_LENGTH + N_FFT
+    hop_samples = hop_frames * HOP_LENGTH
 
     session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     input_name = session.get_inputs()[0].name
@@ -218,29 +235,54 @@ def run_streaming_eval(
         elif audio.shape[1] > 2:
             audio = audio[:, :2]
 
-        feats = extract_dual_channel_features(audio)
-        total_frames = feats.shape[2]
+        if gain != 1.0:
+            audio = audio * np.float32(gain)
+
+        n_samples = audio.shape[0]
         probs: list[float] = []
-        if total_frames < window_frames:
-            pad = np.zeros((feats.shape[0], feats.shape[1], window_frames - total_frames), dtype=np.float32)
-            chunk = np.concatenate([feats, pad], axis=2)[None, ...].astype(np.float32)
-            logits = session.run(None, {input_name: chunk})[0][0]
+        if n_samples < window_samples:
+            pad = np.zeros((window_samples - n_samples, 2), dtype=np.float32)
+            chunk_audio = np.concatenate([audio, pad], axis=0)
+            feats = extract_dual_channel_features(
+                chunk_audio,
+                normalize=normalize,
+                target_rms=target_rms,
+                floor_rms=floor_rms,
+            )
+            logits = session.run(None, {input_name: feats[None, ...].astype(np.float32)})[0][0]
             probs.append(_softmax_wake_prob(logits))
         else:
-            for start in range(0, total_frames - window_frames + 1, hop_frames):
-                chunk = feats[None, :, :, start : start + window_frames].astype(np.float32)
-                logits = session.run(None, {input_name: chunk})[0][0]
+            for start in range(0, n_samples - window_samples + 1, hop_samples):
+                chunk_audio = audio[start : start + window_samples]
+                feats = extract_dual_channel_features(
+                    chunk_audio,
+                    normalize=normalize,
+                    target_rms=target_rms,
+                    floor_rms=floor_rms,
+                )
+                logits = session.run(None, {input_name: feats[None, ...].astype(np.float32)})[0][0]
                 probs.append(_softmax_wake_prob(logits))
 
-        duration_s = audio.shape[0] / float(SAMPLE_RATE)
-        streams.append({"wav": wav_path.name, "label": label, "probs": probs, "duration_s": duration_s})
+        duration_s = n_samples / float(SAMPLE_RATE)
+        streams.append(
+            {
+                "wav": wav_path.name,
+                "label": label,
+                "probs": probs,
+                "max_prob": round(max(probs) if probs else 0.0, 4),
+                "duration_s": round(duration_s, 4),
+            }
+        )
 
-    return evaluate_stream_scores(
+    rows = evaluate_stream_scores(
         streams,
         patience=patience,
         cooldown_ms=cooldown_ms,
         hop_frames=hop_frames,
     )
+    if return_streams:
+        return rows, streams
+    return rows
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -253,6 +295,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cooldown-ms", type=float, default=1500.0)
     parser.add_argument("--window-frames", type=int, default=DEFAULT_WINDOW_FRAMES)
     parser.add_argument("--hop-frames", type=int, default=DEFAULT_HOP_FRAMES)
+    parser.add_argument("--gain", type=float, default=1.0)
+    parser.add_argument("--no-normalize", action="store_true")
+    parser.add_argument("--details", action="store_true", help="Include per-clip max_prob in output JSON")
     parser.add_argument("--out-json", type=Path, default=None)
     parser.add_argument("--parity-checkpoint", type=Path, default=None)
     parser.add_argument("--check-parity", action="store_true")
@@ -274,7 +319,7 @@ def main() -> None:
         print(json.dumps({"parity_max_abs_diff": max_diff}))
 
     if args.data_dir is not None or args.wav_dir is not None:
-        rows = run_streaming_eval(
+        result = run_streaming_eval(
             onnx_path=args.onnx,
             data_dir=args.data_dir,
             labels_path=args.labels,
@@ -283,7 +328,18 @@ def main() -> None:
             cooldown_ms=args.cooldown_ms,
             window_frames=args.window_frames,
             hop_frames=args.hop_frames,
+            gain=args.gain,
+            normalize=not args.no_normalize,
+            return_streams=args.details,
         )
+        if args.details:
+            rows, streams = result  # type: ignore[misc]
+            payload["clips"] = [
+                {"wav": s["wav"], "label": s["label"], "max_prob": s["max_prob"], "duration_s": s["duration_s"]}
+                for s in streams
+            ]
+        else:
+            rows = result  # type: ignore[assignment]
         payload["sweep"] = rows
         print(f"{'thr':>5} {'frr':>8} {'fa/hr':>8} {'tp':>5} {'fn':>5} {'fp':>5} {'hours':>8}")
         for r in rows:

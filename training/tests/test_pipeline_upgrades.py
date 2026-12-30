@@ -275,6 +275,63 @@ class TestSynthHelpers(unittest.TestCase):
 
 @unittest.skipIf(np is None, "numpy not installed")
 class TestNumpyHelpers(unittest.TestCase):
+    def test_silence_safe_rms_norm_and_gain_invariance(self) -> None:
+        from deck_wake_train.features import (
+            NORM_FLOOR_RMS,
+            NORM_TARGET_RMS,
+            WINDOW_SAMPLES,
+            extract_dual_channel_features,
+            normalize_stereo_rms,
+        )
+
+        rng = np.random.default_rng(7)
+        t = np.arange(WINDOW_SAMPLES, dtype=np.float32) / 16000.0
+        sig_l = 0.03 * np.sin(2.0 * np.pi * 440.0 * t) + 0.005 * rng.standard_normal(WINDOW_SAMPLES).astype(np.float32)
+        sig_r = 0.025 * np.sin(2.0 * np.pi * 440.0 * t + 0.4) + 0.005 * rng.standard_normal(WINDOW_SAMPLES).astype(np.float32)
+        stereo = np.stack([sig_l, sig_r], axis=1).astype(np.float32)
+
+        f_1x = extract_dual_channel_features(stereo)
+        f_half = extract_dual_channel_features(stereo * 0.5)
+        f_quarter = extract_dual_channel_features(stereo * 0.25)
+        f_loud = extract_dual_channel_features(stereo * 2.0)
+
+        np.testing.assert_allclose(f_1x, f_half, atol=1e-4)
+        np.testing.assert_allclose(f_1x, f_quarter, atol=1e-4)
+        np.testing.assert_allclose(f_1x, f_loud, atol=1e-4)
+
+        # Silence below floor_rms must NOT be amplified to target_rms.
+        silence = rng.normal(0.0, 0.0005, size=(WINDOW_SAMPLES, 2)).astype(np.float32)
+        norm_sil = normalize_stereo_rms(silence, target_rms=NORM_TARGET_RMS, floor_rms=NORM_FLOOR_RMS)
+        sil_rms = float(np.sqrt(np.mean(norm_sil**2)))
+        self.assertLess(sil_rms, NORM_TARGET_RMS * 0.2)
+
+    def test_runtime_feature_and_trigger_parity(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        from deck_wake_train.features import WINDOW_SAMPLES, extract_dual_channel_features
+
+        runtime_path = Path(__file__).resolve().parents[2] / "runtime" / "deck-wake-dualmic"
+        loader = importlib.machinery.SourceFileLoader("deck_wake_dualmic", str(runtime_path))
+        spec = importlib.util.spec_from_loader("deck_wake_dualmic", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        rng = np.random.default_rng(99)
+        stereo = rng.normal(0.0, 0.02, size=(WINDOW_SAMPLES, 2)).astype(np.float32)
+        np.testing.assert_allclose(
+            extract_dual_channel_features(stereo),
+            mod.extract_dual_channel_features(stereo),
+            atol=1e-6,
+        )
+
+        st = mod.TriggerState(threshold=0.7, patience=2, cooldown_steps=3)
+        fired = [st.step(p) for p in [0.1, 0.8, 0.1, 0.8, 0.85, 0.9, 0.9, 0.9, 0.1, 0.8, 0.85]]
+        self.assertEqual(fired.count(True), 2)
+        self.assertTrue(fired[4])
+        self.assertTrue(fired[10])
+
     def test_mix_with_ambient_snr(self) -> None:
         from deck_wake_train.synth_dataset import mix_with_ambient
 
@@ -339,6 +396,13 @@ class TestTrainUpgrades(unittest.TestCase):
         ds = StereoWakeDataset([], window_frames=98, augment=True, jitter_ms=150.0)
         cropped = ds._crop_or_pad(feats, t_end=1.1)
         self.assertEqual(cropped.shape, (5, 40, 98))
+
+        audio_long = np.zeros((32000, 2), dtype=np.float32)
+        cropped_audio = ds._crop_or_pad_audio(audio_long, t_end=1.1)
+        self.assertEqual(cropped_audio.shape, (ds.window_samples, 2))
+        audio_short = np.zeros((8000, 2), dtype=np.float32)
+        padded_audio = ds._crop_or_pad_audio(audio_short, t_end=None)
+        self.assertEqual(padded_audio.shape, (ds.window_samples, 2))
 
     def test_focal_loss_forward_backward(self) -> None:
         from deck_wake_train.train import FocalLoss
