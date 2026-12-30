@@ -96,26 +96,44 @@ def _best_similarity(norm_transcript: str, norm_wake: str) -> float:
     return best
 
 
+def _split_wake_aliases(wake_phrase: str) -> list[str]:
+    aliases = [normalize_text(p) for p in re.split(r"[,，|]", wake_phrase) if p.strip()]
+    return [a for a in aliases if a]
+
+
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
 def classify_heuristic(transcript: str, wake_phrase: str) -> dict[str, Any]:
     norm_t = normalize_text(transcript)
-    norm_w = normalize_text(wake_phrase)
+    aliases = _split_wake_aliases(wake_phrase)
     if not norm_t:
         return {"label": "neg", "confidence": 0.5, "reason": "empty_transcript"}
-    if norm_w and (norm_t == norm_w or f" {norm_w} " in f" {norm_t} "):
-        return {"label": "wake", "confidence": 0.95, "reason": "wake_phrase_match"}
 
-    ratio = _best_similarity(norm_t, norm_w)
-    if ratio >= 0.55:
+    for norm_w in aliases:
+        if norm_t == norm_w or f" {norm_w} " in f" {norm_t} " or (_has_cjk(norm_w) and norm_w in norm_t):
+            return {"label": "wake", "confidence": 0.95, "reason": f"wake_phrase_match:{norm_w}"}
+
+    best_ratio = 0.0
+    best_alias = ""
+    for norm_w in aliases:
+        ratio = _best_similarity(norm_t, norm_w)
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_alias = norm_w
+
+    if best_ratio >= 0.55:
         return {
             "label": "hard_neg",
-            "confidence": round(min(0.95, 0.5 + ratio * 0.45), 3),
-            "reason": f"similar_to_wake_phrase:{ratio:.2f}",
+            "confidence": round(min(0.95, 0.5 + best_ratio * 0.45), 3),
+            "reason": f"similar_to_wake_phrase:{best_alias}:{best_ratio:.2f}",
         }
-    if ratio >= 0.45:
+    if best_ratio >= 0.45:
         return {
             "label": "ambiguous",
-            "confidence": round(ratio, 3),
-            "reason": f"partial_similarity:{ratio:.2f}",
+            "confidence": round(best_ratio, 3),
+            "reason": f"partial_similarity:{best_alias}:{best_ratio:.2f}",
         }
     return {"label": "neg", "confidence": 0.85, "reason": "no_wake_match"}
 
