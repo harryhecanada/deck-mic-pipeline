@@ -681,6 +681,33 @@ mod tests {
                 assert_eq!(args.max_disk_mb, 256);
                 assert_eq!(args.max_secs, Some(10.0));
                 assert_eq!(args.wav_in, Some(PathBuf::from("/tmp/in.wav")));
+                assert!(args.pause_on_playback);
+                assert_eq!(args.playback_hangover_ms, 1500);
+                assert_eq!(args.ignore_sink, vec!["deck_farfield_sink"]);
+                assert_eq!(args.playback_poll_ms, 150);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::parse_from([
+            "deck-mic",
+            "collect",
+            "--pause-on-playback=false",
+            "--playback-hangover-ms",
+            "2000",
+            "--ignore-sink",
+            "sink_a",
+            "--ignore-sink",
+            "sink_b",
+            "--playback-poll-ms",
+            "250",
+        ]);
+        match cli.command {
+            Commands::Collect(args) => {
+                assert!(!args.pause_on_playback);
+                assert_eq!(args.playback_hangover_ms, 2000);
+                assert_eq!(args.ignore_sink, vec!["sink_a", "sink_b"]);
+                assert_eq!(args.playback_poll_ms, 250);
             }
             other => panic!("unexpected command: {other:?}"),
         }
